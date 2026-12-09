@@ -1,0 +1,408 @@
+"""End-to-end tests against the mock engine: real subprocesses, real HTTP, real swaps.
+
+Run from the repo root:  python -m unittest discover -s tests -v
+"""
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from secondpass import checks, client, parse  # noqa: E402
+from secondpass.config import ConfigError, load  # noqa: E402
+from secondpass.pipeline import Pipeline, reset_for_retry  # noqa: E402
+from secondpass.router import Router  # noqa: E402
+from secondpass.store import Store  # noqa: E402
+from secondpass.supervisor import Supervisor  # noqa: E402
+
+MOCK = ROOT / "tools" / "mock_engine.py"
+sys.path.insert(0, str(ROOT / "tools"))
+import mock_engine  # noqa: E402
+
+FINAL_CHECK = f"{sys.executable} -c \"import fizzbuzz; assert fizzbuzz.fizzbuzz(15) == 'FizzBuzz'\""
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def toml_table(d: dict) -> str:
+    return "{ " + ", ".join(f"{k} = {json.dumps(v)}" for k, v in d.items()) + " }"
+
+
+class Rig:
+    """Writes a config for a set of mock models and runs jobs against it."""
+
+    def __init__(self, tmp: str, models: list, scoper: str, run="", release="", routing="", extra=""):
+        self.tmp = Path(tmp)
+        start = json.dumps([sys.executable, str(MOCK), "--port", "{port}", "--name", "{id}"])
+        text = [
+            f'[run]\nstate_dir = "{self.tmp}/state"\npoll_s = 0.1\n{run}\n',
+            "[release]\n" + (release if "timeout_s" in release else f"timeout_s = 2\n{release}") + "\n",
+            f'[routing]\nscoper = "{scoper}"\n{routing}\n',
+            f'[engines.mock]\nkind = "process"\nstart_cmd = {start}\nready_timeout_s = 15\nstop_timeout_s = 5\n',
+            f'[engines.mocka]\nkind = "process"\napi = "anthropic"\nstart_cmd = {start}\nready_timeout_s = 15\nstop_timeout_s = 5\n',
+            f'[engines.custom]\nkind = "process"\nadapter = "examples.custom_adapter:LogReadyEngine"\nstart_cmd = {start}\nready_timeout_s = 15\nstop_timeout_s = 5\n',
+        ]
+        for m in models:
+            text.append(
+                "[[models]]\n"
+                f'id = "{m["id"]}"\n'
+                f'engine = "{m.get("engine", "mock")}"\n'
+                f'family = "{m.get("family", m["id"])}"\n'
+                f'base_url = "http://127.0.0.1:{free_port()}/v1"\n'
+                f'scores = {toml_table(m.get("scores", {"default": 5}))}\n'
+                f'args = {json.dumps(m.get("args", []))}\n'
+                f'fallback = "{m.get("fallback", "")}"\n'
+                "stall_timeout_s = 10\n"
+            )
+        text.append(extra)
+        self.path = self.tmp / "rig.toml"
+        self.path.write_text("\n".join(text))
+        self.cfg = load(self.path)
+        self.store = Store(self.cfg.state_dir / "secondpass.db")
+        self.log = []
+
+    def new_job(self, checks=None, plan=None) -> str:
+        meta = {"checks": checks or [], "plan_only": False}
+        if plan:
+            meta["plan"] = plan
+        return self.store.new_job("Write fizzbuzz and document it.", str(self.path), meta)
+
+    def run(self, job: str) -> str:
+        return Pipeline(self.cfg, self.store, job, log=self.log.append).run()
+
+    def events(self, job: str, kind: str) -> list:
+        return [e for e in self.store.events(job) if e["kind"] == kind]
+
+    def steps(self, job: str, phase: str, status: str = "done") -> list:
+        return [s for s in self.store.steps(job) if s["phase"] == phase and s["status"] == status]
+
+    def workspace(self, job: str) -> Path:
+        return self.cfg.state_dir / "jobs" / job / "workspace"
+
+    def cleanup(self) -> None:
+        Supervisor(self.cfg, None, None, log=lambda _m: None).unload()
+        self.store.close()
+
+
+AUTHOR = {"id": "alpha", "family": "a", "scores": {"default": 9}}
+REVIEWER = {"id": "beta", "family": "b", "scores": {"default": 5}}
+PLAN_DEPS = {
+    "tasks": [
+        {"id": "one", "title": "First", "spec": "Write one.txt", "outputs": ["one.txt"]},
+        {"id": "two", "title": "Second", "spec": "Write two.txt using one.txt", "outputs": ["two.txt"], "depends_on": ["one"]},
+    ]
+}
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        self.rigs = []
+
+    def tearDown(self):
+        for rig in self.rigs:
+            rig.cleanup()
+        self._tmp.cleanup()
+
+    def rig(self, models, scoper="beta", **kw) -> Rig:
+        rig = Rig(self.tmp, models, scoper, **kw)
+        self.rigs.append(rig)
+        return rig
+
+    def test_happy_path_catches_the_bug_and_batches_by_model(self):
+        rig = self.rig([AUTHOR, REVIEWER])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        ws = rig.workspace(job)
+        self.assertEqual((ws / "fizzbuzz.py").read_text(), mock_engine.GOOD)
+        self.assertTrue((ws / "README.md").is_file())
+        tasks = {t["id"]: t for t in rig.store.tasks(job)}
+        self.assertEqual((tasks["t1"]["author"], tasks["t1"]["reviewer"]), ("alpha", "beta"))
+        self.assertEqual(tasks["t1"]["findings"][0]["severity"], "blocker")  # "critical" was normalised
+        self.assertEqual(tasks["t2"]["findings"], [])
+        # scope on beta, both drafts on alpha, both reviews on beta: three loads, not five
+        self.assertEqual([e["detail"]["model"] for e in rig.events(job, "load_ok")], ["beta", "alpha", "beta"])
+        job_dir = rig.cfg.state_dir / "jobs" / job
+        self.assertIn("n % 15", (job_dir / "tasks" / "t1" / "second-pass.diff").read_text())
+        self.assertIn("**Status:** done", (job_dir / "REPORT.md").read_text())
+        self.assertEqual(json.loads((job_dir / "result.json").read_text())["status"], "done")
+        self.assertFalse((rig.cfg.state_dir / "engine.json").exists(), "model should be unloaded when done")
+
+    def test_dependencies_are_finished_before_dependents_start(self):
+        rig = self.rig([AUTHOR, REVIEWER])
+        job = rig.new_job(plan=PLAN_DEPS)
+        self.assertEqual(rig.run(job), "done", rig.log)
+        order = [(s["task_id"], s["phase"]) for s in rig.store.steps(job) if s["status"] == "done"]
+        self.assertLess(order.index(("one", "review")), order.index(("two", "draft")))
+        self.assertTrue((rig.workspace(job) / "two.txt").is_file())
+
+    def test_failed_load_is_retried(self):
+        fail = Path(self.tmp) / "fail"
+        fail.write_text("1")
+        rig = self.rig([dict(AUTHOR, args=["--fail-file", str(fail)]), REVIEWER])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        failed = rig.events(job, "load_failed")
+        self.assertEqual(len(failed), 1)
+        self.assertIn("simulated load failure", failed[0]["detail"]["error"])
+
+    def test_bad_canary_counts_as_a_failed_load(self):
+        rig = self.rig([dict(AUTHOR, args=["--bad-canary"], fallback="gamma"), REVIEWER, {"id": "gamma", "family": "c", "scores": {"default": 1}}])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertIn("canary", rig.events(job, "load_failed")[0]["detail"]["error"])
+        self.assertEqual({t["author"] for t in rig.store.tasks(job)}, {"gamma"})
+
+    def test_fallback_model_takes_over_when_a_model_will_not_load(self):
+        fail = Path(self.tmp) / "fail"
+        fail.write_text("99")
+        rig = self.rig([
+            dict(AUTHOR, args=["--fail-file", str(fail)], fallback="gamma"),
+            REVIEWER,
+            {"id": "gamma", "family": "c", "scores": {"default": 1}},
+        ])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        for t in rig.store.tasks(job):
+            self.assertEqual((t["author"], t["reviewer"]), ("gamma", "beta"))
+            self.assertTrue(any("author changed from alpha to gamma" in n for n in t["notes"]))
+
+    def test_reviewer_that_will_not_load_blocks_then_resume_finishes_without_redrafting(self):
+        fail = Path(self.tmp) / "fail"
+        fail.write_text("99")
+        rig = self.rig([AUTHOR, dict(REVIEWER, args=["--fail-file", str(fail)])], scoper="alpha")
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "blocked", rig.log)
+        for t in rig.store.tasks(job):
+            self.assertEqual((t["stage"], t["blocked_from"]), ("blocked", "review"))
+            self.assertTrue(t["files"], "the draft must survive the failed switch")
+        self.assertEqual(len(rig.steps(job, "draft")), 2)
+
+        fail.write_text("0")  # the engine problem is fixed
+        self.assertEqual(reset_for_retry(rig.cfg, rig.store, job), 2)
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual(len(rig.steps(job, "draft")), 2, "drafts must not be redone")
+        self.assertEqual((rig.workspace(job) / "fizzbuzz.py").read_text(), mock_engine.GOOD)
+
+    def test_nothing_loads_then_resume(self):
+        fail = Path(self.tmp) / "fail"
+        fail.write_text("99")
+        rig = self.rig([dict(AUTHOR, args=["--fail-file", str(fail)])], scoper="alpha", routing="allow_self_review = true")
+        job = rig.new_job()
+        self.assertEqual(rig.run(job), "blocked", rig.log)
+        self.assertIn("no model could produce a plan", rig.store.job(job)["meta"]["note"])
+        fail.write_text("0")
+        self.assertEqual(rig.run(job), "done", rig.log)
+        report = (rig.cfg.state_dir / "jobs" / job / "REPORT.md").read_text()
+        self.assertIn("self-review", report)
+
+    def test_single_model_without_self_review_is_flagged_not_dropped(self):
+        rig = self.rig([AUTHOR], scoper="alpha")
+        job = rig.new_job()
+        self.assertEqual(rig.run(job), "flagged", rig.log)
+        for t in rig.store.tasks(job):
+            self.assertEqual(t["flag_kind"], "unreviewed")
+        self.assertEqual((rig.workspace(job) / "fizzbuzz.py").read_text(), mock_engine.BAD)
+
+    def test_unusable_output_gets_a_repair_request(self):
+        rig = self.rig([dict(AUTHOR, args=["--garbage", "1"]), REVIEWER])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual(len(rig.steps(job, "draft", "invalid")), 1)
+
+    def test_engine_crash_mid_job_is_reloaded(self):
+        died = Path(self.tmp) / "died"
+        rig = self.rig([dict(AUTHOR, args=["--die-file", str(died), "--die-after", "2"]), REVIEWER])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertTrue(died.exists())
+        self.assertEqual([e["detail"]["model"] for e in rig.events(job, "load_ok")], ["beta", "alpha", "alpha", "beta"])
+        self.assertEqual(len(rig.steps(job, "draft", "failed")), 1)
+
+    def test_failing_checks_send_the_task_back_for_a_second_round(self):
+        rig = self.rig([AUTHOR, dict(REVIEWER, args=["--lazy"])], extra=f"[checks]\ncode = [{json.dumps(FINAL_CHECK)}]\n")
+        job = rig.new_job()
+        self.assertEqual(rig.run(job), "done", rig.log)
+        tasks = {t["id"]: t for t in rig.store.tasks(job)}
+        self.assertEqual((tasks["t1"]["round"], tasks["t2"]["round"]), (2, 1))
+        self.assertEqual(len(rig.steps(job, "fix")), 1)
+        self.assertEqual((rig.workspace(job) / "fizzbuzz.py").read_text(), mock_engine.GOOD)
+
+    def test_still_failing_after_all_rounds_is_flagged_with_the_work_kept(self):
+        rig = self.rig(
+            [dict(AUTHOR, args=["--bad-author"]), dict(REVIEWER, args=["--lazy"])],
+            extra=f"[checks]\ncode = [{json.dumps(FINAL_CHECK)}]\n",
+        )
+        job = rig.new_job()
+        self.assertEqual(rig.run(job), "flagged", rig.log)
+        t1 = rig.store.task(job, "t1")
+        self.assertEqual((t1["stage"], t1["flag_kind"], t1["round"]), ("flagged", "checks", 2))
+        self.assertTrue((rig.workspace(job) / "fizzbuzz.py").is_file())
+        self.assertEqual(rig.store.task(job, "t2")["stage"], "done")
+
+    def test_anthropic_dialect(self):
+        rig = self.rig([AUTHOR, dict(REVIEWER, engine="mocka")])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+
+    def test_custom_adapter_class(self):
+        rig = self.rig([dict(AUTHOR, engine="custom"), REVIEWER])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+
+    def test_http_kind_loads_and_unloads_through_the_servers_own_api(self):
+        port = free_port()
+        server = subprocess.Popen([sys.executable, str(MOCK), "--port", str(port), "--name", "daemon"])
+        self.addCleanup(lambda: (server.kill(), server.wait()))
+        base = f"http://127.0.0.1:{port}"
+        extra = (
+            f'[engines.daemon]\nkind = "http"\nbase_url = "{base}/v1"\nready_timeout_s = 15\n'
+            f'load_request = {{ url = "{base}/admin/load", body = {{ model = "{{api_model}}", keep_alive = -1 }} }}\n'
+            f'unload_request = {{ url = "{base}/admin/unload", body = {{ model = "{{api_model}}", keep_alive = 0 }} }}\n'
+            '[[models]]\nid = "served"\nengine = "daemon"\nfamily = "d"\napi_model = "served:latest"\nscores = { default = 9 }\n'
+        )
+        rig = self.rig([REVIEWER], extra=extra)
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        import urllib.request
+        with client.OPENER.open(urllib.request.Request(f"{base}/admin/state"), timeout=5) as resp:
+            history = json.loads(resp.read())["history"]
+        self.assertEqual(history, [["load", "served:latest"], ["unload", "served:latest"]])
+
+    def test_hardware_not_released_blocks_the_load(self):
+        gauge = Path(self.tmp) / "gpu"
+        gauge.write_text("9000\n11000\n")
+        rig = self.rig(
+            [AUTHOR, REVIEWER],
+            release=f'timeout_s = 0.5\ngpu_query_cmd = ["cat", "{gauge}"]\ngpu_used_mb_max = 500\n',
+            run="swap_retries = 0",
+        )
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "blocked", rig.log)
+        self.assertIn("11000 MB in use", rig.events(job, "load_failed")[0]["detail"]["error"])
+        gauge.write_text("120\n90\n")
+        self.assertEqual(rig.run(job), "done", rig.log)
+
+    def test_interrupted_run_resumes_from_the_last_step_and_reuses_the_loaded_model(self):
+        rig = self.rig([AUTHOR, REVIEWER])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        real_chat, calls = client.chat, {"n": 0}
+
+        def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 5:  # canary, scope, canary, draft t1, then draft t2
+                raise KeyboardInterrupt
+            return real_chat(*args, **kwargs)
+
+        with mock.patch.object(client, "chat", side_effect=flaky):
+            with self.assertRaises(KeyboardInterrupt):
+                rig.run(job)
+        self.assertEqual(rig.store.job(job)["status"], "interrupted")
+        self.assertTrue((rig.cfg.state_dir / "engine.json").exists(), "the model stays loaded for the resume")
+
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertTrue(any("already loaded; reusing" in line for line in rig.log))
+        self.assertEqual([e["detail"]["model"] for e in rig.events(job, "load_ok")], ["beta", "alpha", "beta"])
+        self.assertEqual(len(rig.steps(job, "draft")), 2)
+        self.assertEqual(len(rig.steps(job, "scope")), 1)
+
+
+class CliTests(unittest.TestCase):
+    def test_detached_run_and_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rig = Rig(tmp, [AUTHOR, REVIEWER], "beta")
+            rig.store.close()
+            base = [sys.executable, "-m", "secondpass"]
+            out = subprocess.run(
+                base + ["run", "Write fizzbuzz and document it.", "--config", str(rig.path), "--check", FINAL_CHECK, "--detach"],
+                cwd=ROOT, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            job = out.stdout.splitlines()[0].strip()
+            waited = subprocess.run(
+                base + ["wait", job, "--every", "0.2", "--timeout", "60", "--config", str(rig.path)],
+                cwd=ROOT, capture_output=True, text=True, timeout=90,
+            )
+            self.assertEqual((waited.returncode, waited.stdout.strip()), (0, "done"), waited.stderr)
+            res = subprocess.run(base + ["status", job, "--json", "--config", str(rig.path)], cwd=ROOT, capture_output=True, text=True)
+            status = json.loads(res.stdout)
+            self.assertEqual(status["status"], "done", status)
+            self.assertEqual(status["model_loads"], 3)
+            doctor = subprocess.run(base + ["doctor", "--swap-test", "--config", str(rig.path)], cwd=ROOT, capture_output=True, text=True, timeout=60)
+            self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
+            self.assertIn("ok      alpha", doctor.stdout)
+
+
+class UnitTests(unittest.TestCase):
+    def test_parse_files(self):
+        text = "chatter\n<<<FILE a/b.py>>>\n```python\nx = 1\n```\n<<<END FILE>>>\n<<<FILE notes.md>>>\n```\nkept\n```\n<<<END FILE>>>\n<<<NOTES>>>\nhi\n<<<END NOTES>>>"
+        files, notes = parse.parse_files(text)
+        self.assertEqual(files["a/b.py"], "x = 1\n")
+        self.assertEqual(files["notes.md"], "```\nkept\n```\n")
+        self.assertEqual(notes, "hi")
+        with self.assertRaises(ValueError):
+            parse.parse_files("<<<FILE a.py>>>\nx = 1\n")  # cut off
+        with self.assertRaises(ValueError):
+            parse.parse_files("no files here")
+
+    def test_unsafe_paths_are_refused(self):
+        for bad in ("../x", "/etc/passwd", "a/../../b", "~/x", "C:\\x", ".git/config", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                parse.safe_relpath(bad)
+        self.assertEqual(parse.safe_relpath("./src/a.py"), "src/a.py")
+
+    def test_extract_json_and_reasoning(self):
+        self.assertEqual(parse.extract_json('see [1] then {"a": {"b": 2}} done'), {"a": {"b": 2}})
+        self.assertEqual(parse.extract_json('```json\n{"a": 1}\n```'), {"a": 1})
+        with self.assertRaises(ValueError):
+            parse.extract_json("nothing")
+        self.assertEqual(parse.strip_reasoning("<think>hmm</think>answer"), "answer")
+        self.assertEqual(parse.strip_reasoning("hmm</think>answer"), "answer")
+
+    def test_validate(self):
+        schema = {"type": "object", "required": ["a"], "properties": {"a": {"type": "array", "minItems": 1, "items": {"type": "string"}}}}
+        self.assertEqual(parse.validate({"a": ["x"]}, schema), [])
+        self.assertTrue(parse.validate({"a": []}, schema))
+        self.assertTrue(parse.validate({"a": [1]}, schema))
+        self.assertTrue(parse.validate({}, schema))
+
+    def test_check_placeholders(self):
+        self.assertEqual(checks.expand(["py", "{files:.py}"], ["a.py", "b.md"]), ["py", "a.py"])
+        self.assertIsNone(checks.expand(["py", "{files:.py}"], ["b.md"]))
+        self.assertEqual(checks.expand("lint {files}", ["a b.py"]), "lint 'a b.py'")
+
+    def test_router_prefers_another_family_and_refuses_self_review_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rig = Rig(tmp, [AUTHOR, {"id": "alpha2", "family": "a", "scores": {"default": 8}}, REVIEWER], "beta")
+            router = Router(rig.cfg)
+            self.assertEqual(router.assign("code"), ("alpha", "beta"))
+            self.assertEqual(router.pick_reviewer("code", "alpha", exclude={"beta"}), "alpha2")
+            self.assertIsNone(router.pick_reviewer("code", "alpha", exclude={"beta", "alpha2"}))
+            self.assertEqual(router.relation("alpha", "alpha2"), "same family")
+            rig.store.close()
+
+    def test_config_errors_are_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.toml"
+            path.write_text('[engines.e]\nkind = "process"\nbase_url = "http://127.0.0.1:1/v1"\n[[models]]\nid = "m"\nengine = "e"\n')
+            with self.assertRaisesRegex(ConfigError, "start_cmd"):
+                load(path)
+            path.write_text('[engines.e]\nkind = "external"\nbase_url = "http://127.0.0.1:1/v1"\ntypo = 1\n')
+            with self.assertRaisesRegex(ConfigError, "unknown key"):
+                load(path)
+
+
+if __name__ == "__main__":
+    unittest.main()

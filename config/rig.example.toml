@@ -1,0 +1,119 @@
+# secondpass rig config. Copy to config/rig.toml and edit.
+#
+# Check it with:   python3 -m secondpass doctor
+# Time the swaps:  python3 -m secondpass doctor --swap-test
+#
+# Commands may use these placeholders: {id} {api_model} {port} {base_url}
+
+# ------------------------------------------------------------------ run
+[run]
+state_dir = "state"        # job database, logs, workspaces
+max_rounds = 2             # author -> second pass, at most this many times per task
+max_tasks = 12             # cap on what the scoper may plan
+output_retries = 2         # repair requests when a model's output is unusable
+swap_retries = 1           # extra attempts when a model will not load
+fix_attempts = 1           # tries the loaded model gets at making failing checks pass
+revise_threshold = "minor" # second pass edits for findings at or above: minor | major | blocker
+unload_when_done = true    # free the hardware when a job ends
+
+# ------------------------------------------------------------- release
+# Before a new engine starts, the previous one must really have let go of the hardware.
+[release]
+timeout_s = 180
+settle_s = 2
+gpu_query_cmd = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+gpu_used_mb_max = 800          # every card must be at or below this
+ram_available_mb_min = 100000  # engines that keep experts in system RAM release it slowly; set to suit your RAM
+strict = false                 # true: a release check that cannot run counts as a failure
+# Orchestrator on another machine? Query the rig over ssh instead:
+# gpu_query_cmd = ["ssh", "rig", "nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
+# ram_query_cmd = ["ssh", "rig", "awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo"]
+
+# ------------------------------------------------------------- routing
+[routing]
+scoper = "qwen-flash"          # plans the job; often doubles as the second-pass model
+task_types = ["code", "writing", "analysis", "general"]
+default_type = "general"
+mode = "table"                 # "table": the scores below decide. "scoper": the scoper may also propose models.
+reuse_margin = 1.0             # prefer the scoper as reviewer if it scores within this margin of the best
+allow_self_review = false      # false: with no second model available a task is flagged, never self-reviewed
+# Pin a pairing for a task type:
+# [routing.overrides.code]
+# author = "deepseek-flash"
+# reviewer = "qwen-flash"
+
+[sampling]
+scope = 0.2
+draft = 0.4
+review = 0.2
+revise = 0.2
+
+# -------------------------------------------------------------- engines
+# An engine is how a model is brought up and taken down. Nothing in secondpass is
+# specific to any engine; see config/engines.examples.toml for llama.cpp, vLLM, Ollama,
+# LM Studio, Unsloth, swap proxies and remote boxes.
+#
+# The launch commands below are placeholders. Put the command you have tested by hand
+# (model, quant, context size, GPU split, port) into a small script per engine and call
+# it here, so a load either works exactly as tested or fails loudly.
+
+[engines.strata]
+kind = "process"               # secondpass starts it, watches it and kills it
+api = "openai"
+base_url = "http://127.0.0.1:8101/v1"
+ready_path = "/models"         # GET base_url + ready_path must answer 2xx
+start_cmd = ["/home/you/llm/start-strata.sh", "{port}"]
+ready_timeout_s = 1200
+stop_timeout_s = 90
+
+[engines.maya]
+kind = "process"
+api = "openai"
+base_url = "http://127.0.0.1:8102/v1"
+start_cmd = ["/home/you/llm/start-maya.sh", "{api_model}", "{port}"]
+ready_timeout_s = 1800
+stop_timeout_s = 120
+# api_key_env = "MAYA_API_KEY"  # name of an environment variable holding the key, if you set one
+
+# --------------------------------------------------------------- models
+# scores: how good the model is at each task type, from your own test tasks (any scale).
+# review_scores: optional, if a model reviews better or worse than it writes.
+# family: models from the same family tend to make the same mistakes, so the second
+# pass is taken from a different family whenever one is available.
+
+[[models]]
+id = "qwen-flash"
+engine = "strata"
+family = "qwen"
+api_model = "qwen3.8-flash-next"       # the name the engine expects in API requests
+scores = { code = 7, writing = 7, analysis = 8, general = 7 }
+review_scores = { code = 8 }
+context_tokens = 32768
+max_output_tokens = 6000
+request_timeout_s = 5400               # whole request
+stall_timeout_s = 1200                 # longest silence allowed, including prompt processing
+# request_extra = { top_p = 0.9 }      # merged into every request body
+# fallback = "qwen-flash-small"        # a smaller quant to try if this one will not load
+
+[[models]]
+id = "deepseek-flash"
+engine = "maya"
+family = "deepseek"
+api_model = "deepseek-v4.1-flash-maya-s"
+scores = { code = 9, writing = 6, analysis = 7, general = 7 }
+context_tokens = 32768
+max_output_tokens = 6000
+request_timeout_s = 5400
+stall_timeout_s = 1200
+
+# --------------------------------------------------------------- checks
+# Deterministic checks. Commands come only from here and from --check on the command
+# line, never from a model. Keys: a task type, "all" (every task), "final" (finished job).
+# {files} / {files:.py} expand to the task's files; a check with nothing to run on is skipped.
+[checks]
+code = [["python3", "-m", "py_compile", "{files:.py}"]]
+# final = ["pytest -q"]
+
+# -------------------------------------------------------------- prompts
+# [prompts]
+# dir = "my-prompts"   # files named scope.md, draft.md, review.md, revise.md, fix.md override the defaults

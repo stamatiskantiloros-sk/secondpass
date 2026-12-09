@@ -1,0 +1,33 @@
+# Demo config: two fake models served by tools/mock_engine.py. No GPU needed.
+# Run from the repo root:
+#   python3 -m secondpass run --config config/mock.toml "Write fizzbuzz and document it." \
+#       --check "python3 -c \"import fizzbuzz; assert fizzbuzz.fizzbuzz(15) == 'FizzBuzz'\""
+
+[run]
+state_dir = "state-mock"
+poll_s = 0.2
+
+[routing]
+scoper = "reviewer-b"
+
+[engines.mock]
+kind = "process"
+start_cmd = ["python3", "tools/mock_engine.py", "--port", "{port}", "--name", "{id}", "--load-seconds", "1"]
+ready_timeout_s = 30
+
+[[models]]
+id = "author-a"
+engine = "mock"
+family = "a"
+base_url = "http://127.0.0.1:18101/v1"
+scores = { default = 9 }
+
+[[models]]
+id = "reviewer-b"
+engine = "mock"
+family = "b"
+base_url = "http://127.0.0.1:18102/v1"
+scores = { default = 5 }
+
+[checks]
+code = [["python3", "-m", "py_compile", "{files:.py}"]]

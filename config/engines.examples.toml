@@ -1,0 +1,76 @@
+# Engine recipes. Copy the blocks you need into config/rig.toml.
+#
+# Four kinds cover almost everything:
+#   process   secondpass starts the server, watches the process and kills it
+#   command   start/stop commands that return (systemd, docker, a CLI, ssh)
+#   http      a server that stays up and loads/unloads models through its own HTTP API
+#   external  an endpoint that is just there; secondpass manages nothing
+# Plus: api = "openai" | "anthropic", and adapter = "module:Class" for anything else
+# (examples/custom_adapter.py).
+#
+# Flags and ports below follow each project's documentation at the time of writing.
+# Engines change quickly: run the command by hand once, then `secondpass doctor --swap-test`.
+
+# ---- llama.cpp (llama-server) ------------------------------------------------
+[engines.llamacpp]
+kind = "process"
+base_url = "http://127.0.0.1:8103/v1"
+start_cmd = ["llama-server", "--host", "127.0.0.1", "--port", "{port}", "--n-gpu-layers", "999"]
+# per model:  args = ["--model", "/models/some-model.gguf", "--ctx-size", "32768"]
+
+# ---- vLLM --------------------------------------------------------------------
+[engines.vllm]
+kind = "process"
+base_url = "http://127.0.0.1:8104/v1"
+start_cmd = ["vllm", "serve"]
+# per model:  args = ["org/model-name", "--port", "{port}", "--served-model-name", "{api_model}"]
+
+# ---- Ollama (daemon already running; models loaded and unloaded over its API) ---
+[engines.ollama]
+kind = "http"
+base_url = "http://127.0.0.1:11434/v1"
+load_request = { url = "http://127.0.0.1:11434/api/generate", body = { model = "{api_model}", keep_alive = -1 } }
+unload_request = { url = "http://127.0.0.1:11434/api/generate", body = { model = "{api_model}", keep_alive = 0 } }
+# per model:  api_model = "qwen3:32b"
+
+# ---- LM Studio (run `lms server start` once; models loaded with the lms CLI) ---
+[engines.lmstudio]
+kind = "command"
+base_url = "http://127.0.0.1:1234/v1"
+start_cmd = ["lms", "load", "{api_model}", "--gpu", "max", "-y"]
+stop_cmd = ["lms", "unload", "--all"]
+# per model:  api_model = "the-model-key-from-lms-ls"
+
+# ---- Unsloth (serves OpenAI and Anthropic dialects; needs its API key) ----------
+[engines.unsloth]
+kind = "process"
+base_url = "http://127.0.0.1:8888/v1"      # use the URL `unsloth run` prints
+api_key_env = "UNSLOTH_API_KEY"
+start_cmd = ["unsloth", "run", "--model", "{api_model}"]
+# per model:  api_model = "unsloth/some-model-GGUF:UD-Q4_K_XL"
+
+# ---- A swap proxy (llama-swap or similar) or any always-on endpoint --------------
+# The proxy does the unloading and loading when a request names a different model, so
+# secondpass skips its own release check and the canary request triggers the load.
+[engines.proxy]
+kind = "external"
+base_url = "http://127.0.0.1:9292/v1"
+
+# ---- The rig is another machine: drive it over ssh with systemd units -----------
+# One unit per model on the rig; give the units Conflicts= on each other so only one
+# can run. The orchestrator and its state then live off the GPU box.
+[engines.remote]
+kind = "command"
+base_url = "http://rig.lan:8101/v1"
+start_cmd = ["ssh", "rig", "systemctl", "--user", "start", "llm-{id}.service"]
+stop_cmd = ["ssh", "rig", "systemctl", "--user", "stop", "llm-{id}.service"]
+
+# ---- An engine with an Anthropic-style API only ---------------------------------
+[engines.messages_only]
+kind = "process"
+api = "anthropic"                           # requests go to base_url + "/messages"
+base_url = "http://127.0.0.1:8105/v1"
+start_cmd = ["some-server", "--port", "{port}"]
+
+# ---- Readiness from a command instead of an HTTP path ---------------------------
+# ready_cmd = ["sh", "-c", "curl -fsS {base_url}/models | grep -q {api_model}"]
