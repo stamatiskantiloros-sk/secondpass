@@ -13,6 +13,7 @@ ENGINE_KINDS = ("process", "command", "http", "external")
 API_DIALECTS = ("openai", "anthropic")
 SEVERITIES = ("minor", "major", "blocker")
 ROUTING_MODES = ("table", "scoper")
+VERIFICATION_MODES = ("before_work", "on_load", "strict", "off")
 
 
 class ConfigError(Exception):
@@ -41,6 +42,7 @@ class EngineCfg:
     ready_cmd: list = field(default_factory=list)
     loaded_url: str = ""
     loaded_cmd: list = field(default_factory=list)
+    version_cmd: list = field(default_factory=list)
     load_request: dict = field(default_factory=dict)
     unload_request: dict = field(default_factory=dict)
     ready_timeout_s: float = 900.0
@@ -173,6 +175,14 @@ class DiscoveryCfg:
 
 
 @dataclass
+class VerificationCfg:
+    mode: str = "before_work"
+    max_age_days: float = 30.0
+    context_probe: float = 0.6
+    attempts: int = 2
+
+
+@dataclass
 class SamplingCfg:
     scope: float = 0.2
     draft: float = 0.4
@@ -192,6 +202,7 @@ class Config:
     checks: dict
     prompts_dir: str = ""
     discovery: DiscoveryCfg = field(default_factory=DiscoveryCfg)
+    verification: VerificationCfg = field(default_factory=VerificationCfg)
 
     @property
     def state_dir(self) -> Path:
@@ -210,7 +221,7 @@ def load(path: str | os.PathLike) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
-    known = {"run", "release", "routing", "sampling", "discovery", "engines", "models", "checks", "prompts"}
+    known = {"run", "release", "routing", "sampling", "discovery", "verification", "engines", "models", "checks", "prompts"}
     unknown = set(raw) - known
     if unknown:
         raise ConfigError(f"{path}: unknown section(s) {sorted(unknown)}")
@@ -247,6 +258,7 @@ def load(path: str | os.PathLike) -> Config:
         checks=dict(raw.get("checks", {})),
         prompts_dir=str(raw.get("prompts", {}).get("dir", "")),
         discovery=_build(DiscoveryCfg, raw.get("discovery", {}), "[discovery]"),
+        verification=_build(VerificationCfg, raw.get("verification", {}), "[verification]"),
     )
     _validate(cfg)
     return cfg
@@ -299,6 +311,10 @@ def _validate(cfg: Config) -> None:
                 raise ConfigError(f"[routing.overrides.{ttype}] {role} {mid!r} is not a model id")
     if cfg.run.revise_threshold not in SEVERITIES:
         raise ConfigError(f"[run] revise_threshold must be one of {SEVERITIES}")
+    if cfg.verification.mode not in VERIFICATION_MODES:
+        raise ConfigError(f"[verification] mode must be one of {VERIFICATION_MODES}")
+    if not 0 <= cfg.verification.context_probe <= 1:
+        raise ConfigError("[verification] context_probe must be between 0 and 1 (0 turns the context check off)")
     if cfg.run.max_rounds < 1:
         raise ConfigError("[run] max_rounds must be at least 1")
     for key, cmds in cfg.checks.items():

@@ -18,7 +18,10 @@ Run every command from this folder. Python 3.11+ is the only requirement.
    point them at `config/rig.example.toml`. Do not invent engine commands or model names.
    To demonstrate without GPUs, use `--config config/mock.toml`.
 2. Run `python3 -m secondpass doctor --config <config>`. If it reports problems, show them
-   to the user and stop.
+   to the user and stop. It also lists each model's evidence state. Models without valid
+   evidence are verified before they get any work; with `mode = "strict"` the job stops
+   instead, and you need `python3 -m secondpass verify --config <config>` first (it loads
+   every model once, so tell the user it takes a while).
 3. `python3 -m secondpass hardware --config <config>` shows what is loaded right now. A
    configured model that is already being served is fine: the job detects it, uses it
    first and plans around it. If the output notes GPU memory in use by something the
@@ -63,7 +66,7 @@ Read `state/jobs/<job>/REPORT.md` first. The finished files are in
 |---|---|---|
 | `done` | Every task was drafted, reviewed and passed its checks | Give the user the result and summarise what the second pass changed |
 | `flagged` | There is a result, but a task was not reviewed, or checks still fail | Report exactly which tasks and why, from the report. Do not present it as finished |
-| `blocked` | A model would not load or stay up and nothing could replace it | Show the load errors from the report. After the user fixes the engine: `resume <job> --retry --detach` |
+| `blocked` | A model would not load, stay up or pass verification, and nothing could replace it | Show the errors from the report (load failures, failed checks). After the user fixes the engine or config: `resume <job> --retry --detach` |
 | `stopped` | The run died part-way (reboot, kill) | `resume <job> --detach`; finished steps are not redone |
 | `error` | Unexpected failure | Show the end of `state/jobs/<job>/run.log` |
 

@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from secondpass import checks, client, parse  # noqa: E402
 from secondpass.config import ConfigError, load  # noqa: E402
+from secondpass.evidence import Evidence  # noqa: E402
 from secondpass.pipeline import Pipeline, reset_for_retry  # noqa: E402
 from secondpass.router import Router  # noqa: E402
 from secondpass.store import Store  # noqa: E402
@@ -43,13 +44,14 @@ def toml_table(d: dict) -> str:
 class Rig:
     """Writes a config for a set of mock models and runs jobs against it."""
 
-    def __init__(self, tmp: str, models: list, scoper: str, run="", release="", routing="", extra=""):
+    def __init__(self, tmp: str, models: list, scoper: str, run="", release="", routing="", extra="", verification='mode = "off"'):
         self.tmp = Path(tmp)
         start = json.dumps([sys.executable, str(MOCK), "--port", "{port}", "--name", "{id}"])
         text = [
             f'[run]\nstate_dir = "{self.tmp}/state"\npoll_s = 0.1\n{run}\n',
             "[release]\n" + (release if "timeout_s" in release else f"timeout_s = 2\n{release}") + "\n",
             f'[routing]\nscoper = "{scoper}"\n{routing}\n',
+            f"[verification]\n{verification}\n",
             f'[engines.mock]\nkind = "process"\nstart_cmd = {start}\nready_timeout_s = 15\nstop_timeout_s = 5\n',
             f'[engines.mocka]\nkind = "process"\napi = "anthropic"\nstart_cmd = {start}\nready_timeout_s = 15\nstop_timeout_s = 5\n',
             f'[engines.custom]\nkind = "process"\nadapter = "examples.custom_adapter:LogReadyEngine"\nstart_cmd = {start}\nready_timeout_s = 15\nstop_timeout_s = 5\n',
@@ -96,6 +98,7 @@ class Rig:
         self.store.close()
 
 
+VERIFY = 'mode = "before_work"\ncontext_probe = 0.6'
 AUTHOR = {"id": "alpha", "family": "a", "scores": {"default": 9}}
 REVIEWER = {"id": "beta", "family": "b", "scores": {"default": 5}}
 PLAN_DEPS = {
@@ -254,6 +257,99 @@ class PipelineTests(unittest.TestCase):
         start = rig.store.job(job)["meta"]["hardware_at_start"]
         self.assertEqual(start["gpu_used_mb"], [11000])
         self.assertTrue(any("something this config does not describe" in n for n in start["notes"]))
+
+    # ---- evidence that the models and their configs work ------------------------------
+
+    def test_gate_gathers_evidence_before_any_task_work_and_later_jobs_reuse_it(self):
+        rig = self.rig([AUTHOR, REVIEWER], verification=VERIFY)
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        verified = rig.events(job, "verified")
+        self.assertEqual([(e["detail"]["model"], e["detail"]["passed"]) for e in verified], [("beta", True), ("alpha", True)])
+        first_task_step = min(s["started"] for s in rig.store.steps(job) if s["phase"] == "draft")
+        self.assertTrue(all(e["ts"] < first_task_step for e in verified), "evidence must exist before any task work")
+        self.assertEqual(rig.store.job(job)["meta"]["gate"]["lacked_evidence"].keys(), {"alpha"})
+        # here the gate cost no extra switch: three loads, as without it
+        self.assertEqual([e["detail"]["model"] for e in rig.events(job, "load_ok")], ["beta", "alpha", "beta"])
+        evidence = json.loads((rig.cfg.state_dir / "evidence.json").read_text())
+        for model_id in ("alpha", "beta"):
+            self.assertTrue(evidence[model_id]["passed"])
+            self.assertEqual(set(evidence[model_id]["checks"]), {"identity", "json", "files", "context"})
+        self.assertIn("released_at", evidence["alpha"], "a clean release after unloading is recorded too")
+        self.assertIn("## Evidence that the models work", (rig.cfg.state_dir / "jobs" / job / "REPORT.md").read_text())
+
+        second = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(second), "done", rig.log)
+        self.assertEqual(rig.events(second, "verified"), [], "valid evidence is reused, not gathered again")
+
+    def test_model_with_a_smaller_context_than_configured_is_caught_before_it_does_any_work(self):
+        gamma = {"id": "gamma", "family": "c", "scores": {"default": 1}}
+        rig = self.rig([dict(AUTHOR, args=["--ctx-chars", "6000"], fallback="gamma"), REVIEWER, gamma], verification=VERIFY)
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        record = Evidence(rig.cfg).get("alpha")
+        self.assertFalse(record["passed"])
+        self.assertEqual([name for name, c in record["checks"].items() if not c["ok"]], ["context"])
+        self.assertIn("context_tokens", record["checks"]["context"]["detail"])
+        self.assertEqual([s for s in rig.store.steps(job) if s["model"] == "alpha"], [], "alpha must never get real work")
+        self.assertEqual({t["author"] for t in rig.store.tasks(job)}, {"gamma"})
+        self.assertIn("context failed", (rig.cfg.state_dir / "jobs" / job / "REPORT.md").read_text())
+
+    def test_strict_mode_stops_until_verify_has_been_run(self):
+        rig = self.rig([AUTHOR, REVIEWER], verification='mode = "strict"')
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "blocked", rig.log)
+        self.assertIn("secondpass verify", rig.store.job(job)["meta"]["note"])
+        self.assertEqual(rig.events(job, "load_ok"), [], "nothing may even be loaded without evidence")
+        out = subprocess.run(
+            [sys.executable, "-m", "secondpass", "verify", "--config", str(rig.path)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual(rig.events(job, "verified"), [], "the evidence came from the verify command")
+
+    def test_verify_command_reports_a_model_that_cannot_follow_the_output_format(self):
+        rig = self.rig([dict(AUTHOR, args=["--bad-json"]), REVIEWER], verification=VERIFY)
+        out = subprocess.run(
+            [sys.executable, "-m", "secondpass", "verify", "--config", str(rig.path)],
+            cwd=ROOT, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("alpha: failed", out.stdout)
+        self.assertIn("json:", out.stdout)
+        self.assertIn("beta: valid", out.stdout)
+
+    def test_model_found_already_serving_is_verified_before_it_is_trusted(self):
+        rig = self.rig([AUTHOR, REVIEWER], verification=VERIFY)
+        self.preload(rig, "alpha")
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual([e["detail"]["model"] for e in rig.events(job, "verified")], ["alpha", "beta"])
+        self.assertEqual(rig.steps(job, "scope")[0]["model"], "alpha")
+
+    def test_evidence_stops_counting_when_the_config_changes_or_it_gets_old(self):
+        rig = self.rig([AUTHOR, REVIEWER], verification=VERIFY)
+        evidence, model = Evidence(rig.cfg), rig.cfg.models["alpha"]
+        self.assertEqual(evidence.status(model)[0], "missing")
+        evidence.record(model, True, {"json": {"ok": True, "detail": ""}}, [], {})
+        self.assertEqual(evidence.status(model)[0], "valid")
+        model.context_tokens += 1
+        self.assertEqual(evidence.status(model)[0], "stale")
+        model.context_tokens -= 1
+        model.args = ["--some-other-quant"]
+        self.assertEqual(evidence.status(model)[0], "stale", "a changed launch command invalidates the evidence")
+        model.args = []
+        self.assertEqual(evidence.status(model)[0], "valid")
+        model.engine.version_cmd = ["echo", "engine 2.0"]
+        self.assertEqual(Evidence(rig.cfg).status(model)[0], "stale", "an engine upgrade invalidates the evidence")
+        model.engine.version_cmd = []
+        data = evidence.all()
+        data["alpha"]["verified_at"] -= 40 * 86400
+        evidence.path.write_text(json.dumps(data))
+        self.assertEqual(evidence.status(model)[0], "expired")
+        evidence.record(model, False, {"json": {"ok": False, "detail": "bad"}}, [], {})
+        self.assertEqual(evidence.status(model)[0], "failed")
 
     # ---- the rest ----------------------------------------------------------------------
 
@@ -478,7 +574,21 @@ class CliTests(unittest.TestCase):
             self.assertEqual(status["model_loads"], 3)
             doctor = subprocess.run(base + ["doctor", "--swap-test", "--config", str(rig.path)], cwd=ROOT, capture_output=True, text=True, timeout=60)
             self.assertEqual(doctor.returncode, 0, doctor.stdout + doctor.stderr)
-            self.assertIn("ok      alpha", doctor.stdout)
+            self.assertIn("alpha: valid", doctor.stdout)
+            self.assertIn("ok      context", doctor.stdout)
+
+
+    def test_job_survives_its_output_pipe_closing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rig = Rig(tmp, [AUTHOR, REVIEWER], "beta")
+            rig.store.close()
+            cmd = f'{sys.executable} -m secondpass run "Write fizzbuzz and document it." --config {rig.path} | head -n 2'
+            subprocess.run(cmd, shell=True, cwd=ROOT, capture_output=True, text=True, timeout=90)
+            res = subprocess.run(
+                [sys.executable, "-m", "secondpass", "status", "--json", "--config", str(rig.path)],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual([j["status"] for j in json.loads(res.stdout)], ["done"])
 
 
 class UnitTests(unittest.TestCase):

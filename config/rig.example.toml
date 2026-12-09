@@ -50,6 +50,15 @@ enabled = true
 canary = true                  # a model found serving must also answer the canary before it is trusted
 stop_adopted = true            # false: never stop a model that was started outside secondpass
 
+# -------------------------------------------------------- verification
+# No model gets work without evidence that it works with its current config.
+# `secondpass verify` gathers it ahead of time; see README "Evidence before work".
+[verification]
+mode = "before_work"           # before_work | on_load | strict | off
+max_age_days = 30              # evidence older than this is gathered again (0 = never expires)
+context_probe = 0.6            # how much of context_tokens the context check fills (0 = skip it)
+attempts = 2                   # tries per check before it counts as failed
+
 [sampling]
 scope = 0.2
 draft = 0.4
@@ -75,6 +84,8 @@ ready_path = "/models"         # GET base_url + ready_path must answer 2xx
 start_cmd = ["/home/you/llm/start-strata.sh", "{port}"]
 ready_timeout_s = 1200
 stop_timeout_s = 90
+# version_cmd = ["/path/to/engine", "--version"]   # its output is part of the evidence fingerprint,
+#                                                  # so upgrading the engine makes models get verified again
 
 [engines.maya]
 kind = "process"

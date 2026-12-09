@@ -19,6 +19,7 @@ import time
 
 from . import client
 from .engines import EngineError, kill_pid, make_engine
+from .evidence import Evidence, verify_model
 
 
 def origin(loaded_by) -> str:
@@ -41,6 +42,8 @@ class Supervisor:
         self.strays = []  # other models found serving alongside the loaded one
         self.unavailable = {}  # model id -> reason
         self.loads = 0
+        self.evidence = Evidence(cfg)
+        self._load_seconds = {}
         self._warned = set()
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self._adopt(cleanup=manage)
@@ -50,23 +53,30 @@ class Supervisor:
         return self.engine.model.id if self.engine else None
 
     # public ---------------------------------------------------------------
-    def ensure(self, model_id: str):
-        """Make model_id the loaded model. Returns its config or raises SwapError."""
+    def ensure(self, model_id: str, reverify: bool = False):
+        """Make model_id the loaded model, with evidence that it works. Returns its config
+        or raises SwapError. A model is never handed back unverified (unless verification is off)."""
         model = self.cfg.models[model_id]
         if model_id in self.unavailable:
             raise SwapError(f"{model_id} is unavailable: {self.unavailable[model_id]}")
+        if self.cfg.verification.mode == "strict" and not reverify:
+            self._require_evidence(model)  # refuses here, before anything is loaded
         if self.current_id == model_id:
             if self._healthy():
+                self._require_evidence(model, reverify)
                 return model
             self.log(f"{model_id} is loaded but not answering; reloading it")
         last = None
         for attempt in range(1, 2 + self.cfg.run.swap_retries):
             started = time.time()
             try:
+                previous = self.current_id
                 self._unload()
                 self._stop_strays()
                 if model.engine.kind != "external":
                     self._wait_released()
+                    if previous and previous != model_id:
+                        self.evidence.note_release(previous)
                 self.log(f"loading {model_id} (attempt {attempt})")
                 self._start(model)
                 self._canary(model)
@@ -80,6 +90,8 @@ class Supervisor:
             seconds = round(time.time() - started, 1)
             self.log(f"{model_id} is ready ({seconds}s)")
             self._event("load_ok", model=model_id, attempt=attempt, seconds=seconds)
+            self._load_seconds[model_id] = seconds
+            self._require_evidence(model, reverify)
             return model
         self.mark_unavailable(model_id, str(last))
         raise SwapError(f"{model_id}: {last}")
@@ -102,6 +114,50 @@ class Supervisor:
             self.log(f"leaving {self.current_id} loaded: it was already running before this job")
             return
         self._unload(force=True, explicit=explicit)
+
+    def confirm_released(self) -> bool:
+        """After an unload: check the hardware really is free, and record that for the last model."""
+        try:
+            self._wait_released()
+        except EngineError as exc:
+            self.log(f"after unloading: {exc}")
+            return False
+        return True
+
+    # evidence -------------------------------------------------------------
+    def _require_evidence(self, model, force: bool = False) -> None:
+        """The loaded model must have passed verification with exactly this config."""
+        mode = self.cfg.verification.mode
+        if mode == "off" and not force:
+            return
+        state, why = self.evidence.status(model)
+        if state == "valid" and not force:
+            return
+        if mode == "strict" and not force:
+            reason = f"no evidence that {model.id} works with its current config: {why}. Run 'secondpass verify {model.id}'"
+            self.mark_unavailable(model.id, reason)
+            raise SwapError(reason)
+        self.log(f"verifying {model.id}: {'requested' if force and state == 'valid' else why}")
+        try:
+            identity = self.engine.probe() if self.engine is not None else ("down", "")
+        except EngineError:
+            identity = ("down", "")
+        passed, checks, warnings, measures = verify_model(model, self.cfg, identity)
+        if model.id in self._load_seconds:
+            measures["load_seconds"] = self._load_seconds[model.id]
+        self.evidence.record(model, passed, checks, warnings, measures)
+        summary = {name: c["ok"] for name, c in checks.items()}
+        self._event("verified", model=model.id, passed=passed, checks=summary, warnings=warnings)
+        for warning in warnings:
+            self.log(f"  warning: {warning}")
+        if passed:
+            self.log(f"{model.id} passed verification ({', '.join(summary)})")
+            return
+        failed = "; ".join(f"{name}: {c['detail']}" for name, c in checks.items() if not c["ok"])
+        reason = f"failed verification: {failed}"
+        self.log(f"{model.id} {reason}")
+        self.mark_unavailable(model.id, reason)
+        raise SwapError(f"{model.id} {reason}")
 
     # looking at what is already there -------------------------------------
     def snapshot(self) -> dict:

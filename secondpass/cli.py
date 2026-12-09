@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .config import ConfigError, load
 from .engines import ps_token
+from .evidence import Evidence
 from .pipeline import Pipeline, reset_for_retry
 from .router import Router
 from .store import Store
@@ -70,12 +71,24 @@ def make_log(job_dir: Path, quiet: bool = False):
     job_dir.mkdir(parents=True, exist_ok=True)
     path = job_dir / "run.log"
 
+    state = {"quiet": quiet}
+
     def log(message: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {message}"
-        if not quiet:
-            print(line, flush=True)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+        if state["quiet"]:
+            return
+        try:
+            print(line, flush=True)
+        except OSError:
+            # The terminal or pipe we were printing to has gone away. A job that may run for
+            # hours must not die of that: keep going and keep writing run.log.
+            state["quiet"] = True
+            try:
+                sys.stdout = open(os.devnull, "w")
+            except OSError:
+                pass
 
     return log
 
@@ -109,12 +122,16 @@ def _execute(cfg, store, job_id: str, quiet: bool = False) -> int:
             store.set_job(job_id, status="error")
             return 1
     if not quiet:
-        print(f"\njob {job_id}: {status}")
-        if status != "planned":
-            print(f"report:    {job_dir / 'REPORT.md'}")
-            print(f"workspace: {job_dir / 'workspace'}")
-        else:
-            print(f"plan:      {job_dir / 'plan.json'}  (run 'resume {job_id}' to execute it)")
+        try:
+            print(f"\njob {job_id}: {status}")
+            if status != "planned":
+                print(f"report:    {job_dir / 'REPORT.md'}")
+                print(f"workspace: {job_dir / 'workspace'}")
+            else:
+                print(f"plan:      {job_dir / 'plan.json'}  (run 'resume {job_id}' to execute it)")
+            sys.stdout.flush()
+        except OSError:
+            pass
     return EXIT.get(status, 1)
 
 
@@ -266,10 +283,14 @@ def cmd_models(args) -> int:
     cfg = load(args.config)
     router = Router(cfg)
     print(f"scoper: {cfg.routing.scoper}   routing mode: {cfg.routing.mode}\n")
+    evidence = Evidence(cfg)
     for m in cfg.models.values():
         state = "" if m.enabled else "  (disabled)"
         print(f"{m.id}{state}: engine {m.engine.name} [{m.engine.kind}, {m.engine.api}], family {router.family(m)}, "
               f"context {m.context_tokens}, scores {m.scores}")
+        if cfg.verification.mode != "off":
+            status, why = evidence.status(m)
+            print(f"    evidence: {status} ({why})")
     print()
     for ttype in cfg.routing.task_types:
         author, reviewer = router.assign(ttype)
@@ -297,27 +318,51 @@ def cmd_doctor(args) -> int:
         print("  note: no release checks are configured ([release] gpu_query_cmd / ram_available_mb_min)")
     cmd_models(args)
     if not args.swap_test:
-        print("\nrun 'doctor --swap-test' to load every model once and time it")
+        print("\nrun 'verify' to load every model once, test it and record the evidence")
         return 1 if problems else 0
     if busy:
-        print("\na job is running; not starting the swap test")
+        print("\na job is running; not starting verification")
         return 1
-    print("\nswap test: loading every enabled model in turn")
+    return max(cmd_verify(args), 1 if problems else 0)
+
+
+def cmd_verify(args) -> int:
+    """Load each model, run the verification checks, record the evidence."""
+    cfg = load(args.config)
+    wanted = list(getattr(args, "models", None) or [m.id for m in cfg.enabled_models()])
+    for model_id in wanted:
+        if model_id not in cfg.models:
+            raise SystemExit(f"no such model in the config: {model_id}")
+    _refuse_if_busy(cfg)
+    failed = []
     with Lock(cfg.state_dir / "orchestrator.lock"):
         sup = Supervisor(cfg, None, None, log=lambda msg: print(f"  {msg}"))
         sup.discover()
-        for m in cfg.enabled_models():
-            started = time.time()
+        wanted.sort(key=lambda m: m != sup.current_id)  # start with whatever is already loaded
+        for model_id in wanted:
+            print(f"\n{model_id}")
             try:
-                sup.ensure(m.id)
-                took = time.time() - started
-                print(f"  ok      {m.id}: {took:.0f}s (ready_timeout_s is {m.ready_timeout:.0f}; "
-                      f"about {max(60, took * 3):.0f} would be a safe value)")
+                sup.ensure(model_id, reverify=True)
             except SwapError as exc:
-                problems += 1
-                print(f"  FAILED  {m.id}: {exc}")
+                failed.append(model_id)
+                print(f"  FAILED  {exc}")
+                continue
+            record = sup.evidence.get(model_id) or {}
+            for name, check in record.get("checks", {}).items():
+                print(f"  ok      {name}: {check['detail']}")
+            if record.get("load_seconds") is not None:
+                took = record["load_seconds"]
+                print(f"  load took {took:g}s (ready_timeout_s is {cfg.models[model_id].ready_timeout:.0f}; "
+                      f"about {max(60, took * 3):.0f} would be a safe value)")
+        last = sup.current_id
         sup.unload()
-    return 1 if problems else 0
+        if last and sup.current_id is None and sup.confirm_released():
+            sup.evidence.note_release(last)
+    print()
+    for model_id in wanted:
+        status, why = Evidence(cfg).status(cfg.models[model_id])
+        print(f"{model_id}: {status} ({why})")
+    return 1 if failed else 0
 
 
 def cmd_unload(args) -> int:
@@ -398,9 +443,13 @@ def main(argv=None) -> int:
     p = sub.add_parser("models", parents=[common], help="show the model table and who gets which task type")
     p.set_defaults(fn=cmd_models)
 
-    p = sub.add_parser("doctor", parents=[common], help="check the config; with --swap-test, load each model once")
-    p.add_argument("--swap-test", action="store_true")
+    p = sub.add_parser("doctor", parents=[common], help="check the config and show the routing")
+    p.add_argument("--swap-test", action="store_true", help="also run 'verify' for every model")
     p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser("verify", parents=[common], help="load models, test them, and record evidence that they work")
+    p.add_argument("models", nargs="*", help="model ids (default: every enabled model)")
+    p.set_defaults(fn=cmd_verify)
 
     p = sub.add_parser("unload", parents=[common], help="stop whichever model is loaded")
     p.set_defaults(fn=cmd_unload)

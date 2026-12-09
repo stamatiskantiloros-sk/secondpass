@@ -32,8 +32,9 @@ Run the tests with `python3 -m unittest discover -s tests`.
    llama.cpp, vLLM, Ollama, LM Studio, Unsloth, swap proxies and a remote rig over ssh.
 3. List your models with their engine, family and scores per task type.
 4. `python3 -m secondpass doctor` checks the config and shows who would get what.
-5. `python3 -m secondpass doctor --swap-test` loads every model once, runs the canary,
-   unloads it, and tells you how long each load took so you can set the timeouts.
+5. `python3 -m secondpass verify` loads every model once, tests it, records the evidence
+   that it works with this exact config, and tells you how long each load took so you
+   can set the timeouts. Jobs will not give a model work without that evidence.
 
 ## Commands
 
@@ -45,7 +46,8 @@ status [<job>]       list jobs / show one                          --json
 wait <job>           block until the job stops                     --timeout S
 hardware             what is loaded right now and how full the GPUs and RAM are   --json
 models               the model table and the routing it produces
-doctor               check the config                              --swap-test
+doctor               check the config and show the routing
+verify [model ...]   load models, test them, record evidence that they work
 unload               stop whichever model is loaded
 ```
 
@@ -107,6 +109,43 @@ Servers that hold many models need `loaded_url` (a JSON listing of what is loade
 `loaded_cmd` (exit code 0 means this model is loaded); `config/engines.examples.toml` shows
 both.
 
+### Evidence before work
+
+No model gets real work on trust. Before the plan continues past scoping, every model in
+it must have evidence that it works with its current config. A model is verified while it
+is loaded, with checks for exactly what the pipeline depends on:
+
+| Check | What it proves |
+|---|---|
+| load and canary | The engine starts, becomes ready and answers a prompt with a known answer |
+| identity | The server reports the model the config says it should be serving |
+| json | It returns a small JSON object exactly as asked (plans and reviews are JSON) |
+| files | It returns a file in the marker format (every draft and fix uses it) |
+| context | It still recalls the start of a prompt about as long as `context_probe` of the configured context, so a server launched with a smaller window than `context_tokens` is caught instead of silently truncating your tasks |
+| release | After it is stopped, the GPUs and RAM really are free again (recorded at the next switch) |
+
+The result is stored in `state/evidence.json` with a fingerprint of the config it was
+tested with: launch command, address, API dialect, model name, context and output sizes,
+request extras, and the engine version if you give the engine a `version_cmd`. Change any
+of those and the evidence stops counting. It also expires after `max_age_days`.
+
+`[verification] mode` decides what happens when evidence is missing:
+
+- `before_work` (default): the scoper is verified when it loads; then, before any task
+  starts, every other model in the plan is loaded and verified. A model that fails is
+  marked unavailable and its tasks are rerouted before anything was spent on it. The
+  first job after a config change pays for this with extra loads; later jobs reuse the
+  evidence and pay nothing.
+- `on_load`: each model is verified the first time it is loaded. No extra loads, but a
+  broken reviewer is only discovered after the drafts are written.
+- `strict`: a job never verifies. Without valid evidence nothing is loaded and the job is
+  `blocked` until you run `secondpass verify`.
+- `off`: no evidence required.
+
+Run `secondpass verify` after changing a config or upgrading an engine and the gate costs
+nothing at job time. `secondpass models` shows the evidence state of every model, and each
+report has an "Evidence that the models work" table.
+
 ### What a model switch involves
 
 1. Stop the old engine (stop command, then SIGTERM, then SIGKILL on its process group).
@@ -124,6 +163,7 @@ both.
 | Engine dies mid-request | The stream stalls or breaks, the engine is reloaded and the step is retried |
 | Output is unusable or cut off | The model gets a repair request, `output_retries` times |
 | The second pass cannot be completed | The task is `flagged` and the unreviewed draft is kept |
+| A model loads but its config is wrong (context too small, cannot follow the output formats) | It fails verification before it is given any work, and its tasks are rerouted |
 | A model is already loaded when the job starts | It is detected, used first, and only stopped when a switch needs the hardware |
 | Something unknown is holding the GPUs | Noted up front; loads wait for it to clear, then fail cleanly. It is never killed |
 | Orchestrator is killed or the box reboots | `resume` continues from the last committed step and reuses the model if it is still loaded |
@@ -144,7 +184,8 @@ Nothing in the code knows about any particular engine.
 
 Each engine also has `api = "openai"` (`/chat/completions`) or `"anthropic"` (`/messages`),
 a readiness check (`ready_path` or `ready_cmd`), an optional "what is loaded" check
-(`loaded_url` or `loaded_cmd`), and optional `env`, `cwd`, `api_key_env`.
+(`loaded_url` or `loaded_cmd`), an optional `version_cmd` (so an engine upgrade invalidates
+old evidence), and optional `env`, `cwd`, `api_key_env`.
 For anything else, write a small adapter class and name it with `adapter = "module:Class"`;
 `examples/custom_adapter.py` shows one.
 
@@ -167,6 +208,7 @@ secondpass from an agent whose model runs somewhere else, or run the CLI directl
 ```
 state/secondpass.db              jobs, tasks, every step and its raw output, engine events
 state/engine.json                which model is loaded right now
+state/evidence.json              the last verification result per model, with its config fingerprint
 state/logs/                      engine stdout/stderr, one file per load
 state/jobs/<job>/REPORT.md       what happened
 state/jobs/<job>/result.json     the same, for programs

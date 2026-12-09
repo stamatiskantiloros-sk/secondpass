@@ -11,6 +11,9 @@ Flags let you inject the failures the orchestrator must survive:
   --bad-canary         come up but answer the canary prompt wrongly
   --garbage N          the first N real answers are unusable text
   --die-file F --die-after N   crash once, on the Nth real request
+  --ctx-chars N        behave like a server whose context window is too small: only the
+                       last N characters of a prompt are seen
+  --bad-json           cannot return the JSON object the verification asks for
   --lazy               as a reviewer: find nothing and fix nothing
   --bad-author         as an author: never fix the bug
 """
@@ -91,6 +94,16 @@ def answer(prompt: str) -> str:
         return "nope" if OPTS.bad_canary else "ready"
     phase, task, rnd = match.group(1), match.group(2) or "", int(match.group(3) or 0)
 
+    if phase == "verifyjson":
+        token = re.search(r'"token": "(\w+)"', prompt)
+        return "Sure! Here you go." if OPTS.bad_json or not token else json.dumps({"ok": True, "token": token.group(1)})
+    if phase == "verifyfiles":
+        wanted = re.search(r"file named (\S+) whose only content is the line: (\S+)", prompt)
+        return block(wanted.group(1), wanted.group(2) + "\n") if wanted else "?"
+    if phase == "verifycontext":
+        phrase = re.search(r"The passphrase is (\S+)\. Remember it", prompt)
+        return phrase.group(1) if phrase else "I do not know."
+
     COUNT["real"] += 1
     if OPTS.die_file and COUNT["real"] == OPTS.die_after and not Path(OPTS.die_file).exists():
         Path(OPTS.die_file).write_text("died once")
@@ -166,6 +179,8 @@ class Handler(BaseHTTPRequestHandler):
         if not anthropic and not self.path.endswith("/chat/completions"):
             return self._json({"error": "not found"}, 404)
         prompt = "\n".join(m["content"] for m in body.get("messages", []) if m.get("role") == "user")
+        if OPTS.ctx_chars:
+            prompt = prompt[-OPTS.ctx_chars :]
         text = answer(prompt)
         if not body.get("stream"):
             if anthropic:
@@ -200,6 +215,8 @@ def main():
     p.add_argument("--garbage", type=int, default=0)
     p.add_argument("--die-file")
     p.add_argument("--die-after", type=int, default=0)
+    p.add_argument("--ctx-chars", type=int, default=0)
+    p.add_argument("--bad-json", action="store_true")
     p.add_argument("--lazy", action="store_true")
     p.add_argument("--bad-author", action="store_true")
     OPTS = p.parse_args()

@@ -184,6 +184,7 @@ class Pipeline:
             if self.store.job(self.job_id)["meta"].get("plan_only"):
                 status = "planned"
             else:
+                self._gate()
                 self._loop()
                 status = self._finish()
         except JobBlocked as exc:
@@ -318,6 +319,46 @@ class Pipeline:
             "The reviewer must be a different model from the author, from a different family where possible."
         )
         return "\n".join(lines) + "\n"
+
+    # the evidence gate ----------------------------------------------------
+    def _gate(self) -> None:
+        """No task work starts until every model in the plan has evidence that it works with
+        its current config. Missing evidence is gathered now, or the job stops here."""
+        mode = self.cfg.verification.mode
+        if mode == "off":
+            return
+        tasks = [t for t in self.store.tasks(self.job_id) if t["stage"] in ACTIVE]
+        needed = []
+        for role in ("author", "reviewer"):
+            for t in tasks:
+                if t[role] and t[role] not in needed:
+                    needed.append(t[role])
+        evidence = self.sup.evidence
+        missing = {m: evidence.status(self.cfg.models[m])[1] for m in needed if not evidence.valid(self.cfg.models[m])}
+        self.store.set_job(self.job_id, gate={"needed": needed, "lacked_evidence": missing, "mode": mode})
+        if not missing:
+            if needed:
+                self.log(f"evidence gate: every model in the plan has valid evidence ({', '.join(needed)})")
+            return
+        listing = "; ".join(f"{m} ({why})" for m, why in missing.items())
+        if mode == "strict":
+            raise JobBlocked(
+                f"evidence gate: no valid evidence for {listing}. Run 'secondpass verify', then resume this job"
+            )
+        if mode == "on_load":
+            self.log(f"evidence gate: {listing}; each will be verified when it is first loaded")
+            return
+        self.log(f"evidence gate: verifying before any task work: {listing}")
+        drafts = [t["author"] for t in tasks if t["stage"] == "draft"]
+        busiest = max(set(drafts), key=drafts.count) if drafts else None
+        current = self.sup.current_id
+        # Loaded model first (no switch needed); the model with the most drafting to do last, so
+        # it is the one left loaded when the work starts.
+        for model_id in sorted(missing, key=lambda m: (m != current, m == busiest)):
+            try:
+                self.sup.ensure(model_id)
+            except SwapError as exc:
+                self.log(f"evidence gate: {exc}; its tasks will be routed to another model")
 
     # scheduling -----------------------------------------------------------
     def _loop(self) -> None:
@@ -770,6 +811,24 @@ class Pipeline:
             if t.get("check_report"):
                 lines += ["- Check output:", "", "```", t["check_report"], "```"]
             lines.append("")
+        used = [self.cfg.routing.scoper] + [t[r] for t in tasks for r in ("author", "reviewer") if t[r]]
+        used += [s["model"] for s in self.store.steps(self.job_id)]
+        used += (meta.get("gate") or {}).get("needed", [])
+        used += [e["detail"].get("model") for e in events if e["kind"] == "verified"]
+        used = [m for m in dict.fromkeys(used) if m in self.cfg.models]
+        if self.cfg.verification.mode != "off" and used:
+            lines += ["## Evidence that the models work", "", "| Model | Evidence | Checks | Load | Speed |", "|---|---|---|---|---|"]
+            notes = []
+            for model_id in used:
+                state, why = self.sup.evidence.status(self.cfg.models[model_id])
+                record = self.sup.evidence.get(model_id) or {}
+                marks = ", ".join(f"{name} {'ok' if c['ok'] else 'FAILED'}" for name, c in (record.get("checks") or {}).items())
+                load = f"{record['load_seconds']:g}s" if record.get("load_seconds") is not None else "-"
+                speed = f"{record['chars_per_s']:g} chars/s" if record.get("chars_per_s") else "-"
+                lines.append(f"| {model_id} | {state}: {why} | {marks or '-'} | {load} | {speed} |")
+                notes += [f"- {model_id}: {w}" for w in record.get("warnings") or []]
+                notes += [f"- {model_id}: {name} failed: {c['detail']}" for name, c in (record.get("checks") or {}).items() if not c["ok"]]
+            lines += [""] + notes + ([""] if notes else [])
         final = meta.get("final_checks") or {}
         if final.get("ran"):
             lines += ["## Final checks", "", "Passed." if final["ok"] else "FAILED.", "", "```", final["report"], "```", ""]
