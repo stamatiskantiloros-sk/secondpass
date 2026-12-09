@@ -3,7 +3,7 @@
 # Check it with:   python3 -m secondpass doctor
 # Time the swaps:  python3 -m secondpass doctor --swap-test
 #
-# Commands may use these placeholders: {id} {api_model} {port} {base_url}
+# Commands may use these placeholders: {id} {api_model} {port} {base_url} {context}
 
 # ------------------------------------------------------------------ run
 [run]
@@ -15,6 +15,7 @@ swap_retries = 1           # extra attempts when a model will not load
 fix_attempts = 1           # tries the loaded model gets at making failing checks pass
 revise_threshold = "minor" # second pass edits for findings at or above: minor | major | blocker
 unload_when_done = true    # free the hardware when a job ends
+output_share = 0.35        # part of the context kept free for the answer when input is pasted into a prompt
 
 # ------------------------------------------------------------- release
 # Before a new engine starts, the previous one must really have let go of the hardware.
@@ -59,6 +60,15 @@ max_age_days = 30              # evidence older than this is gathered again (0 =
 context_probe = 0.6            # how much of context_tokens the context check fills (0 = skip it)
 attempts = 2                   # tries per check before it counts as failed
 
+# -------------------------------------------------------------- tuning
+# With context_tokens = "auto" (the default) secondpass measures the largest context each
+# model can run with on this machine, once per launch config and hardware.
+[tuning]
+fill = 0.85                    # a candidate context must pass a recall test with a prompt this full
+max_trials = 10                # at most this many attempts per model
+# Adding or changing a GPU changes this command's output, and the measurement is redone:
+hardware_cmd = ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"]
+
 [sampling]
 scope = 0.2
 draft = 0.4
@@ -81,7 +91,7 @@ base_url = "http://127.0.0.1:8101/v1"
 ready_path = "/models"         # GET base_url + ready_path must answer 2xx
                                # the same address is asked "which model do you hold?" when a job starts,
                                # so api_model below must match the name the server lists there
-start_cmd = ["/home/you/llm/start-strata.sh", "{port}"]
+start_cmd = ["/home/you/llm/start-strata.sh", "{port}", "{context}"]   # the script passes {context} on as the engine's context size
 ready_timeout_s = 1200
 stop_timeout_s = 90
 # version_cmd = ["/path/to/engine", "--version"]   # its output is part of the evidence fingerprint,
@@ -91,12 +101,20 @@ stop_timeout_s = 90
 kind = "process"
 api = "openai"
 base_url = "http://127.0.0.1:8102/v1"
-start_cmd = ["/home/you/llm/start-maya.sh", "{api_model}", "{port}"]
+start_cmd = ["/home/you/llm/start-maya.sh", "{api_model}", "{port}", "{context}"]
 ready_timeout_s = 1800
 stop_timeout_s = 120
 # api_key_env = "MAYA_API_KEY"  # name of an environment variable holding the key, if you set one
 
 # --------------------------------------------------------------- models
+# context_tokens: "auto" (the default) finds the largest context that works on this machine.
+#   - If the launch command contains {context}, secondpass starts the engine with different
+#     sizes, from context_max downwards, and keeps the largest that loads and passes a recall
+#     test. Set context_max to the largest context the model itself supports.
+#   - If it does not, the engine picks its own context and secondpass measures what it got.
+#   Or give a number to fix it yourself.
+# max_output_tokens: "auto" (the default) lets every answer use all the room left in the
+#   context after the prompt. Give a number to cap answers.
 # scores: how good the model is at each task type, from your own test tasks (any scale).
 # review_scores: optional, if a model reviews better or worse than it writes.
 # family: models from the same family tend to make the same mistakes, so the second
@@ -109,10 +127,13 @@ family = "qwen"
 api_model = "qwen3.8-flash-next"       # the name the engine expects in API requests
 scores = { code = 7, writing = 7, analysis = 8, general = 7, scope = 8 }   # scope: how good it is at planning
 review_scores = { code = 8 }
-context_tokens = 32768
-max_output_tokens = 6000
-request_timeout_s = 5400               # whole request
+context_tokens = "auto"
+context_max = 262144                   # upper bound for the search: the model's own maximum
+context_min = 8192
+context_step = 4096
+max_output_tokens = "auto"
 stall_timeout_s = 1200                 # longest silence allowed, including prompt processing
+# request_timeout_s = 14400            # optional overall limit per request (default: none)
 # request_extra = { top_p = 0.9 }      # merged into every request body
 # fallback = "qwen-flash-small"        # a smaller quant to try if this one will not load
 
@@ -122,9 +143,7 @@ engine = "maya"
 family = "deepseek"
 api_model = "deepseek-v4.1-flash-maya-s"
 scores = { code = 9, writing = 6, analysis = 7, general = 7, scope = 6 }
-context_tokens = 32768
-max_output_tokens = 6000
-request_timeout_s = 5400
+context_max = 262144
 stall_timeout_s = 1200
 
 # --------------------------------------------------------------- checks

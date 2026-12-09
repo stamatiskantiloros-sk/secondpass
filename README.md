@@ -19,7 +19,7 @@ flowchart LR
     C -- no --> D
 ```
 
-Three things it is built to guarantee:
+Four things it is built to guarantee:
 
 1. **One model at a time.** Two models are never loaded together.
 2. **Nothing is lost.** Every finished step is saved before the next one starts. If a model
@@ -27,6 +27,9 @@ Three things it is built to guarantee:
    stopped.
 3. **No engine is special.** llama.cpp, vLLM, Ollama, LM Studio, Unsloth, Strata, Maya or
    whatever comes next: an engine is a few lines of config.
+4. **The whole machine is used.** Each model runs with the largest context your hardware
+   can hold, and every answer may use all the room that is left in it. Nothing is capped
+   at a "safe" few thousand tokens.
 
 It needs Python 3.11 or newer and nothing else. There is nothing to install.
 
@@ -55,21 +58,26 @@ python3 -m secondpass run --config config/mock.toml "Write fizzbuzz and document
 What you will see, shortened:
 
 ```
-loading reviewer-b                      <- model 1 is loaded, tested, and writes the plan
-reviewer-b passed verification
+tuning reviewer-b: finding the largest context it can run with on this hardware
+  32000 tokens: works                   <- this engine reports its context; a test confirms it
+reviewer-b passed verification          <- model 1 is tested, then writes the plan
 plan: 2 task(s)
-evidence gate: verifying before any task work: author-a
-loading author-a                        <- model 2 is loaded and tested
+tuning author-a: finding the largest context it can run with on this hardware
+  65536 tokens: does not work           <- too big for the (fake) hardware
+  8192 tokens: works
+  36864 tokens: works                   <- the largest that fits
+author-a passed verification            <- model 2 is tested before it gets any work
   [t1] draft on author-a: ok            <- it writes both drafts
   [t2] draft on author-a: ok
 loading reviewer-b                      <- back to model 1 for both reviews
   [t1] review on reviewer-b: ok         <- it finds the bug ...
   [t1] revise on reviewer-b: ok         <- ... and fixes it
 final checks passed
-job 20261209-145900-7849: done
+job 20261209-151513-d9bf: done
 ```
 
-The finished files and a `REPORT.md` are under `state-mock/jobs/<job>/`.
+The finished files and a `REPORT.md` are under `state-mock/jobs/<job>/`. Run the same
+command again and the measuring and testing are skipped: the results are on file.
 
 To run the test suite: `python3 -m unittest discover -s tests`
 
@@ -86,10 +94,14 @@ To run the test suite: `python3 -m unittest discover -s tests`
      family, because related models tend to make the same mistakes.
    - `scores`: how good it is at each kind of task. The numbers are yours; base them on a
      few test tasks.
+   - `context_max`: the largest context the model itself supports. secondpass searches
+     downwards from there for the largest one your hardware can hold.
 4. **Check the config.** `python3 -m secondpass doctor`
-5. **Prove the models work.** `python3 -m secondpass verify` loads each model once, tests
-   it and saves the result. Jobs refuse to give work to a model without this proof (see
-   [the evidence gate](#3-it-makes-sure-the-models-work-the-evidence-gate)).
+5. **Measure and prove.** `python3 -m secondpass verify` finds the largest context each
+   model can run with, tests the model and saves the results. Jobs refuse to give work to
+   a model without this proof (see
+   [the evidence gate](#3-it-makes-sure-the-models-work-the-evidence-gate)). The first run
+   loads each model several times; after that the results are reused.
 
 A model entry looks like this:
 
@@ -100,7 +112,14 @@ engine = "strata"
 family = "qwen"
 api_model = "qwen3.8-flash-next"     # the name the server uses for this model
 scores = { code = 7, writing = 7, analysis = 8, scope = 8 }
-context_tokens = 32768
+context_max = 262144                 # search for the largest workable context up to here
+```
+
+and the engine's start command passes the context size along:
+
+```toml
+[engines.strata]
+start_cmd = ["/home/you/llm/start-strata.sh", "{port}", "{context}"]
 ```
 
 Every setting is explained by a comment in `config/rig.example.toml`.
@@ -129,7 +148,7 @@ All commands:
 | `hardware` | Show which model is loaded right now and how full the GPUs and RAM are. Changes nothing. |
 | `models` | Show your models, whether each has valid evidence, and who would get which kind of task. |
 | `doctor` | Check the config for mistakes. |
-| `verify [model ...]` | Load models, test them and save the evidence. Run it after changing a config or upgrading an engine. |
+| `verify [model ...]` | Measure each model's largest workable context, test it and save the evidence. Run it after changing a config, an engine or the hardware. `--retune` measures again. |
 | `unload` | Stop whichever model is loaded. |
 
 Options for `run`:
@@ -167,6 +186,7 @@ jobs/<job>/tasks/<id>/     each draft, each review, and second-pass.diff:
 jobs/<job>/run.log         the full log of the run
 jobs/<job>/result.json     the report as data, for programs
 evidence.json              proof that each model works, and with which config
+tuned.json                 the largest workable context found for each model
 engine.json                which model is loaded right now
 logs/                      what each engine printed while loading
 secondpass.db              every job, task and step, with the raw model output
@@ -255,7 +275,40 @@ In `before_work` mode the first job after a config change costs some extra model
 Later jobs reuse the proof. Running `secondpass verify` beforehand avoids the cost at job
 time altogether.
 
-### 4. It works around the one-model limit
+### 4. It uses the largest context your hardware can hold
+
+The *context* is how much text a model can handle in one request: the prompt and the
+answer together. It decides how much a model can read and how much it can write, so
+secondpass does not settle for a small fixed number.
+
+**Finding the context.** By default (`context_tokens = "auto"`) the largest workable
+context is measured for each model, in one of two ways:
+
+| If the start command | secondpass |
+|---|---|
+| contains `{context}` | starts the engine with different sizes, beginning at `context_max`, and keeps the largest one that loads and passes a memory test: a passphrase at the very start of a prompt that fills most of the window, and a question about it at the end. |
+| has no `{context}` | lets the engine choose, then finds out what it chose: it asks the server where the server says, and confirms with the same memory test. If the server does not say, it sends longer and longer prompts until one fails. |
+
+The result is kept in `state/tuned.json`. It is measured again when the start command, the
+engine version, the search bounds or the hardware change (the `hardware_cmd` in `[tuning]`
+notices a new GPU).
+
+**Using the context.** Prompt and answer share the window, so the most an answer can be
+is whatever the prompt leaves. With `max_output_tokens = "auto"` (the default) every
+request asks for all of that room. When input files are pasted into a prompt, they may
+fill up to 65% of the context; the rest is kept for the answer (`output_share`).
+
+**What it costs.** The search loads a model several times, once per model. `verify` does
+it ahead of time. There is no overall time limit on a request by default, because a long
+answer on local hardware can legitimately take hours; `stall_timeout_s` still catches an
+engine that has stopped producing output.
+
+> **Bigger is not always better.** A larger context needs more memory. On a machine that
+> is already full, that memory may come out of what the model itself uses on the GPU, and
+> generation gets slower. If a model is too slow at its largest context, lower
+> `context_max`, or set `context_tokens` to a number you choose.
+
+### 5. It works around the one-model limit
 
 Switching models is slow, so work is organised by model, not by task. The scheduler does
 everything the loaded model can do before switching, then loads the model with the most
@@ -268,7 +321,7 @@ total: once to plan, once for all five drafts, once for all five reviews.
 Tasks that depend on each other cost extra switches, so the scoper is told to avoid
 dependencies where it can.
 
-### 5. Switching models safely
+### 6. Switching models safely
 
 Each switch has four steps, and each is checked:
 
@@ -277,7 +330,7 @@ Each switch has four steps, and each is checked:
 3. Start the new engine and wait until it is ready.
 4. Ask it a question with a known answer.
 
-### 6. When things go wrong
+### 7. When things go wrong
 
 | Problem | What secondpass does |
 |---|---|
@@ -285,6 +338,7 @@ Each switch has four steps, and each is checked:
 | A model hangs, crashes or answers wrongly while loading | Tries again, then gives up on that model for this run. |
 | A model is given up on | Its tasks go to its `fallback` model, then to the next best model in your table. |
 | No other model can take over | Those tasks become `blocked`, with their work kept. Everything else carries on. |
+| A context size is too large for the machine | The search tries the next smaller size. Only a model that cannot run at any size is given up on. |
 | A model loads but is misconfigured | It fails the evidence tests before getting any work. |
 | An engine dies in the middle of a request | The engine is reloaded and the step is repeated. |
 | A model's answer is unusable or cut off | It is told what was wrong and asked again. |
@@ -313,6 +367,7 @@ Optional settings for any engine:
 | `ready_path` or `ready_cmd` | How to tell the server is ready. |
 | `loaded_url` or `loaded_cmd` | How to ask which model is in memory. |
 | `version_cmd` | A command that prints the engine version, so an upgrade triggers new tests. |
+| `context_url` | A page where the server reports its context size, for engines that choose it themselves. |
 | `env`, `cwd`, `api_key_env` | Environment, working folder, and the name of a variable holding an API key. |
 
 If an engine needs something none of this covers, write a small Python class and point
@@ -344,6 +399,9 @@ commands directly.
 - **Authors have no tools.** Each task must fit in a single response, so large problems
   depend on good planning. Use `--plan-only` to read the plan before spending hours on it.
 - **Routing is only as good as your scores.** Re-test your models after upgrading an engine.
+- **The largest context can be slow.** See the note under "largest context" above.
+- **Token counts are estimates between measurements.** If a server rejects a request as
+  too long, secondpass asks for a shorter answer and tries again.
 - **Linux and macOS only.**
 - **Tested against the bundled fake engine**, not against every real engine. Run `verify`
   on your own setup before relying on it.
@@ -357,6 +415,7 @@ commands directly.
 | Author | The model that writes a task's first version. |
 | Reviewer, second pass | A different model that checks the author's work and fixes it. |
 | Family | A group of related models, such as all Qwen models. Author and reviewer come from different families when possible. |
+| Context | How much text a model can handle in one request, prompt and answer together, counted in tokens. |
 | Evidence | A saved test result showing that a model works with its current config. |
 | Adopted model | A model that was already running when the job started and is used as it is. |
 | Swap, switch | Unloading one model and loading another. |

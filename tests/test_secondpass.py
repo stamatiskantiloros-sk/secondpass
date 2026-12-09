@@ -66,6 +66,8 @@ class Rig:
                 f'scores = {toml_table(m.get("scores", {"default": 5}))}\n'
                 f'args = {json.dumps(m.get("args", []))}\n'
                 f'fallback = "{m.get("fallback", "")}"\n'
+                f'context_tokens = {json.dumps(m.get("context_tokens", 16384))}\n'
+                f'context_max = {m.get("context_max", 0)}\n'
                 "stall_timeout_s = 10\n"
             )
         text.append(extra)
@@ -290,7 +292,7 @@ class PipelineTests(unittest.TestCase):
         record = Evidence(rig.cfg).get("alpha")
         self.assertFalse(record["passed"])
         self.assertEqual([name for name, c in record["checks"].items() if not c["ok"]], ["context"])
-        self.assertIn("context_tokens", record["checks"]["context"]["detail"])
+        self.assertIn("smaller than 16384 tokens", record["checks"]["context"]["detail"])
         self.assertEqual([s for s in rig.store.steps(job) if s["model"] == "alpha"], [], "alpha must never get real work")
         self.assertEqual({t["author"] for t in rig.store.tasks(job)}, {"gamma"})
         self.assertIn("context failed", (rig.cfg.state_dir / "jobs" / job / "REPORT.md").read_text())
@@ -334,9 +336,9 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(evidence.status(model)[0], "missing")
         evidence.record(model, True, {"json": {"ok": True, "detail": ""}}, [], {})
         self.assertEqual(evidence.status(model)[0], "valid")
-        model.context_tokens += 1
-        self.assertEqual(evidence.status(model)[0], "stale")
-        model.context_tokens -= 1
+        model.context += 4096
+        self.assertEqual(evidence.status(model)[0], "stale", "a different working context needs new evidence")
+        model.context -= 4096
         model.args = ["--some-other-quant"]
         self.assertEqual(evidence.status(model)[0], "stale", "a changed launch command invalidates the evidence")
         model.args = []
@@ -350,6 +352,89 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(evidence.status(model)[0], "expired")
         evidence.record(model, False, {"json": {"ok": False, "detail": "bad"}}, [], {})
         self.assertEqual(evidence.status(model)[0], "failed")
+
+    # ---- the largest context the hardware supports -------------------------------------
+
+    def tuned(self, rig, model_id):
+        return json.loads((rig.cfg.state_dir / "tuned.json").read_text())[model_id]
+
+    def test_launch_search_finds_the_largest_context_the_hardware_can_hold(self):
+        # the "hardware" (the mock) cannot allocate more than 40000 tokens; the config allows up to 65536
+        alpha = dict(AUTHOR, context_tokens="auto", context_max=65536, args=["--ctx", "{context}", "--max-ctx", "40000"])
+        rig = self.rig([alpha, REVIEWER])
+        sup = Supervisor(rig.cfg, None, None, log=rig.log.append)
+        model = sup.ensure("alpha")
+        self.assertEqual(model.context, 36864, rig.log)  # largest multiple of the 4096 step that fits
+        record = self.tuned(rig, "alpha")
+        self.assertEqual([(t["context"], t["ok"]) for t in record["trials"]],
+                         [(65536, False), (8192, True), (36864, True), (49152, False), (40960, False)])
+        self.assertIn("out of memory", record["trials"][0]["detail"])
+        self.assertEqual(record["token_counts"], "from the server")
+        self.assertIn("36864", model.launch_cmd, "the engine must be left running with the context that was found")
+        self.assertTrue(sup._healthy())
+        fresh = Supervisor(rig.cfg, None, None, log=rig.log.append)
+        self.assertIsNone(fresh.lacks(rig.cfg.models["alpha"]), "the measurement is reused, not repeated")
+        self.assertEqual(rig.cfg.models["alpha"].context, 36864)
+
+    def test_context_is_measured_on_the_running_server_when_the_engine_picks_it(self):
+        alpha = dict(AUTHOR, context_tokens="auto", args=["--ctx", "30000"])  # no {context}: secondpass cannot choose
+        rig = self.rig([alpha, REVIEWER])
+        model = Supervisor(rig.cfg, None, None, log=rig.log.append).ensure("alpha")
+        self.assertEqual(model.context, 28672, rig.log)
+        self.assertTrue(self.tuned(rig, "alpha")["source"].startswith("measured with recall tests"))
+
+    def test_context_reported_by_the_server_is_used_once_a_recall_test_confirms_it(self):
+        alpha = dict(AUTHOR, context_tokens="auto", args=["--ctx", "30000", "--report-ctx"])
+        rig = self.rig([alpha, REVIEWER])
+        model = Supervisor(rig.cfg, None, None, log=rig.log.append).ensure("alpha")
+        self.assertEqual(model.context, 30000, rig.log)
+        self.assertEqual(len(self.tuned(rig, "alpha")["trials"]), 1)
+
+    def test_silently_truncating_server_without_token_counts_is_measured_with_a_safety_margin(self):
+        alpha = dict(AUTHOR, context_tokens="auto", args=["--ctx", "30000", "--truncate", "--no-usage"])
+        rig = self.rig([alpha, REVIEWER])
+        model = Supervisor(rig.cfg, None, None, log=rig.log.append).ensure("alpha")
+        self.assertEqual(model.context, int(28672 * 0.85), rig.log)
+        self.assertIn("estimated", self.tuned(rig, "alpha")["source"])
+
+    def test_answers_get_all_the_room_left_in_the_context_and_requests_still_fit(self):
+        # both servers reject any request whose prompt plus max_tokens exceeds their context
+        rig = self.rig([dict(AUTHOR, args=["--ctx", "16384"]), dict(REVIEWER, args=["--ctx", "16384"])], verification=VERIFY)
+        job = rig.new_job(checks=[FINAL_CHECK])
+        asked, real_chat = [], client.chat
+
+        def spy(model, messages, *args, **kwargs):
+            asked.append(kwargs.get("max_tokens") or client.output_room(model, messages))
+            return real_chat(model, messages, *args, **kwargs)
+
+        with mock.patch.object(client, "chat", side_effect=spy):
+            self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual([s for s in rig.store.steps(job) if s["status"] != "done"], [], "no request may overflow the context")
+        self.assertGreater(max(asked), 12000, "a short prompt should leave most of a 16384-token context for the answer")
+
+    def test_job_with_untuned_models_measures_them_once_then_reuses_the_result(self):
+        alpha = dict(AUTHOR, context_tokens="auto", context_max=65536, args=["--ctx", "{context}", "--max-ctx", "40000"])
+        beta = dict(REVIEWER, context_tokens="auto", args=["--ctx", "30000", "--report-ctx"])
+        rig = self.rig([alpha, beta], verification=VERIFY)
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual({e["detail"]["model"]: e["detail"]["context"] for e in rig.events(job, "tuned")},
+                         {"beta": 30000, "alpha": 36864})
+        first_task_step = min(s["started"] for s in rig.store.steps(job) if s["phase"] == "draft")
+        self.assertTrue(all(e["ts"] < first_task_step for e in rig.events(job, "tuned")))
+        self.assertIn("36864 tokens", (rig.cfg.state_dir / "jobs" / job / "REPORT.md").read_text())
+        second = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(second), "done", rig.log)
+        self.assertEqual(rig.events(second, "tuned") + rig.events(second, "verified"), [])
+        self.assertEqual([e["detail"]["context"] for e in rig.events(second, "load_ok")], [30000, 36864, 30000])
+
+    def test_model_that_cannot_run_at_any_context_is_given_up_on(self):
+        alpha = dict(AUTHOR, context_tokens="auto", context_max=65536, args=["--ctx", "{context}", "--max-ctx", "1000"], fallback="gamma")
+        rig = self.rig([alpha, REVIEWER, {"id": "gamma", "family": "c", "scores": {"default": 1}}])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual({t["author"] for t in rig.store.tasks(job)}, {"gamma"})
+        self.assertIn("does not run even with a context of 8192", rig.events(job, "model_unavailable")[0]["detail"]["reason"])
 
     # ---- the rest ----------------------------------------------------------------------
 
@@ -617,6 +702,19 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(parse.strip_reasoning("<think>hmm</think>answer"), "answer")
         self.assertEqual(parse.strip_reasoning("hmm</think>answer"), "answer")
 
+    def test_output_room(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rig = Rig(tmp, [AUTHOR, REVIEWER], "beta")
+            model, prompt = rig.cfg.models["alpha"], [{"role": "user", "content": "x" * 4000}]
+            self.assertEqual(model.max_output_tokens, "auto")
+            model.context = 100000
+            self.assertGreater(client.output_room(model, prompt), 95000)
+            model.max_output_tokens = 2000
+            self.assertEqual(client.output_room(model, prompt), 2000)
+            model.max_output_tokens, model.context = "auto", 1000
+            self.assertEqual(client.output_room(model, prompt), 256)
+            rig.store.close()
+
     def test_validate(self):
         schema = {"type": "object", "required": ["a"], "properties": {"a": {"type": "array", "minItems": 1, "items": {"type": "string"}}}}
         self.assertEqual(parse.validate({"a": ["x"]}, schema), [])
@@ -654,6 +752,10 @@ class UnitTests(unittest.TestCase):
                 load(path)
             path.write_text('[engines.e]\nkind = "external"\nbase_url = "http://127.0.0.1:1/v1"\ntypo = 1\n')
             with self.assertRaisesRegex(ConfigError, "unknown key"):
+                load(path)
+            path.write_text('[engines.e]\nkind = "process"\nbase_url = "http://127.0.0.1:1/v1"\nstart_cmd = ["x", "--ctx", "{context}"]\n'
+                            '[[models]]\nid = "m"\nengine = "e"\n')
+            with self.assertRaisesRegex(ConfigError, "context_max"):
                 load(path)
 
 

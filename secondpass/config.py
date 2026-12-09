@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import re
 import tomllib
@@ -43,6 +44,7 @@ class EngineCfg:
     loaded_url: str = ""
     loaded_cmd: list = field(default_factory=list)
     version_cmd: list = field(default_factory=list)
+    context_url: str = ""
     load_request: dict = field(default_factory=dict)
     unload_request: dict = field(default_factory=dict)
     ready_timeout_s: float = 900.0
@@ -62,8 +64,11 @@ class ModelCfg:
     api_model: str = ""
     scores: dict = field(default_factory=dict)
     review_scores: dict = field(default_factory=dict)
-    context_tokens: int = 16384
-    max_output_tokens: int = 4096
+    context_tokens: int | str = "auto"      # "auto": measure the largest context this hardware supports
+    context_max: int = 0                    # upper bound for the search (the model's trained context)
+    context_min: int = 8192
+    context_step: int = 4096
+    max_output_tokens: int | str = "auto"   # "auto": every answer may use all the room left in the context
     args: list = field(default_factory=list)
     start_cmd: list = field(default_factory=list)
     stop_cmd: list = field(default_factory=list)
@@ -73,13 +78,27 @@ class ModelCfg:
     fallback: str = ""
     enabled: bool = True
     stream: bool = True
-    request_timeout_s: float = 3600.0
+    request_timeout_s: float = 0.0          # 0: no overall limit, only stall_timeout_s
     stall_timeout_s: float = 900.0
     request_extra: dict = field(default_factory=dict)
     canary_prompt: str = "Reply with exactly one word: ready"
     canary_expect: str = "(?i)ready"
     canary_max_tokens: int = 512
     notes: str = ""
+    # Working values, set at run time (from the config, or from state/tuned.json for "auto").
+    context: int = field(default=0, repr=False)
+    chars_per_token: float = field(default=3.0, repr=False)
+    filler_cpt: float = field(default=0.0, repr=False)
+
+    @property
+    def auto_context(self) -> bool:
+        return self.context_tokens == "auto"
+
+    @property
+    def launch_tunable(self) -> bool:
+        """True if the launch command takes the context size from secondpass ({context})."""
+        raw = [self.start_cmd, self.args, self.env, self.engine.start_cmd, self.engine.env, self.engine.load_request]
+        return "{context}" in json.dumps(raw, default=str)
 
     @property
     def url(self) -> str:
@@ -98,6 +117,7 @@ class ModelCfg:
                 "{api_model}": self.api_model or self.id,
                 "{port}": str(port),
                 "{base_url}": self.url,
+                "{context}": str(self.context),
             }
             for key, sub in subs.items():
                 value = value.replace(key, sub)
@@ -142,6 +162,7 @@ class RunCfg:
     check_timeout_s: float = 600.0
     unload_when_done: bool = True
     poll_s: float = 2.0
+    output_share: float = 0.35   # part of the context kept free for the answer when pasting input
 
 
 @dataclass
@@ -183,6 +204,14 @@ class VerificationCfg:
 
 
 @dataclass
+class TuningCfg:
+    fill: float = 0.85                 # how much of a candidate context the proving prompt fills
+    max_trials: int = 10
+    probe_cap_tokens: int = 1048576    # never probe beyond this when nothing else bounds the search
+    hardware_cmd: list = field(default_factory=list)   # its output is part of the tuning fingerprint
+
+
+@dataclass
 class SamplingCfg:
     scope: float = 0.2
     draft: float = 0.4
@@ -203,6 +232,7 @@ class Config:
     prompts_dir: str = ""
     discovery: DiscoveryCfg = field(default_factory=DiscoveryCfg)
     verification: VerificationCfg = field(default_factory=VerificationCfg)
+    tuning: TuningCfg = field(default_factory=TuningCfg)
 
     @property
     def state_dir(self) -> Path:
@@ -221,7 +251,7 @@ def load(path: str | os.PathLike) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
-    known = {"run", "release", "routing", "sampling", "discovery", "verification", "engines", "models", "checks", "prompts"}
+    known = {"run", "release", "routing", "sampling", "discovery", "verification", "tuning", "engines", "models", "checks", "prompts"}
     unknown = set(raw) - known
     if unknown:
         raise ConfigError(f"{path}: unknown section(s) {sorted(unknown)}")
@@ -240,6 +270,9 @@ def load(path: str | os.PathLike) -> Config:
         data = dict(data)
         where = f"[[models]] #{i + 1} ({data.get('id', '?')})"
         engine_name = data.pop("engine", None)
+        for runtime in ("context", "chars_per_token", "filler_cpt"):
+            if runtime in data:
+                raise ConfigError(f"{where}: '{runtime}' is not a setting (did you mean context_tokens?)")
         if engine_name not in engines:
             raise ConfigError(f"{where}: engine {engine_name!r} is not defined under [engines]")
         model = _build(ModelCfg, data, where, engine=engines[engine_name])
@@ -259,6 +292,7 @@ def load(path: str | os.PathLike) -> Config:
         prompts_dir=str(raw.get("prompts", {}).get("dir", "")),
         discovery=_build(DiscoveryCfg, raw.get("discovery", {}), "[discovery]"),
         verification=_build(VerificationCfg, raw.get("verification", {}), "[verification]"),
+        tuning=_build(TuningCfg, raw.get("tuning", {}), "[tuning]"),
     )
     _validate(cfg)
     return cfg
@@ -284,6 +318,17 @@ def _validate(cfg: Config) -> None:
             raise ConfigError(f"{where}: needs a base_url (on the model or its engine), e.g. http://127.0.0.1:8080/v1")
         if model.engine.kind in ("process", "command") and not model.engine.adapter and not model.launch_cmd:
             raise ConfigError(f"{where}: engine kind {model.engine.kind!r} needs a start_cmd on the model or its engine")
+        for key in ("context_tokens", "max_output_tokens"):
+            value = getattr(model, key)
+            if value != "auto" and (not isinstance(value, int) or isinstance(value, bool) or value < 256):
+                raise ConfigError(f'{where}: {key} must be "auto" or a number of tokens')
+        if model.auto_context and model.launch_tunable and model.context_max < model.context_min:
+            raise ConfigError(
+                f"{where}: its launch command takes {{context}}, so the search needs an upper bound: set "
+                "context_max to the largest context the model itself supports"
+            )
+        if not model.auto_context:
+            model.context = int(model.context_tokens)
         if model.fallback and model.fallback not in cfg.models:
             raise ConfigError(f"{where}: fallback {model.fallback!r} is not a model id")
         if model.fallback == model.id:
@@ -313,6 +358,10 @@ def _validate(cfg: Config) -> None:
         raise ConfigError(f"[run] revise_threshold must be one of {SEVERITIES}")
     if cfg.verification.mode not in VERIFICATION_MODES:
         raise ConfigError(f"[verification] mode must be one of {VERIFICATION_MODES}")
+    if not 0.1 <= cfg.tuning.fill <= 0.95:
+        raise ConfigError("[tuning] fill must be between 0.1 and 0.95")
+    if not 0.05 <= cfg.run.output_share <= 0.8:
+        raise ConfigError("[run] output_share must be between 0.05 and 0.8")
     if not 0 <= cfg.verification.context_probe <= 1:
         raise ConfigError("[verification] context_probe must be between 0 and 1 (0 turns the context check off)")
     if cfg.run.max_rounds < 1:

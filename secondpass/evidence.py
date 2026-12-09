@@ -20,10 +20,9 @@ import json
 import secrets
 import time
 
-from . import client, parse
+from . import client, parse, tune
 from .engines import run_cmd
 
-PROBE_LINE = "Reference line {n:05d}: nothing on this line matters for the question at the end.\n"
 
 
 def _ask(model, text: str) -> str:
@@ -66,23 +65,15 @@ def check_files(model) -> tuple:
 
 
 def check_context(model, fraction: float) -> str:
-    """Fill roughly `fraction` of the configured context and ask for something from the very start."""
-    passphrase = f"{secrets.choice(['PLUM', 'IRIS', 'OPAL', 'ELMS', 'KITE'])}-{secrets.randbelow(9000) + 1000}"
-    budget = int((model.context_tokens - 600) * fraction * 3)  # about 3 characters per token, on the safe side
-    lines = max(1, budget // len(PROBE_LINE.format(n=0)))
-    text = (
-        "# secondpass phase: verifycontext\n"
-        f"The passphrase is {passphrase}. Remember it.\n\n"
-        + "".join(PROBE_LINE.format(n=n) for n in range(lines))
-        + "\nWhat was the passphrase given at the very start of this message? Reply with the passphrase only.\n"
-    )
-    answer, _ = _ask(model, text)
-    if passphrase not in answer:
-        raise ValueError(
-            f"it could not recall the start of a {len(text)}-character prompt (answered {answer[:80]!r}); "
-            f"the server's context window is probably smaller than context_tokens = {model.context_tokens}"
-        )
-    return f"recalled the start of a {len(text)}-character prompt"
+    """Fill `fraction` of the working context and ask for something from the very start."""
+    phrase = f"{secrets.choice(['PLUM', 'IRIS', 'OPAL', 'ELMS', 'KITE'])}-{secrets.randbelow(9000) + 1000}"
+    # Without a measured ratio, assume 3 characters per token: the prompt then comes out
+    # shorter than intended, never longer than the context.
+    tokens = int((model.context - 1500) * fraction)
+    ok, detail = tune.recall(model, tokens, model.filler_cpt or 3.0, phrase)
+    if not ok:
+        raise ValueError(f"{detail}; the server's context window is probably smaller than {model.context} tokens")
+    return detail
 
 
 def verify_model(model, cfg, identity: tuple) -> tuple:
@@ -117,11 +108,13 @@ def verify_model(model, cfg, identity: tuple) -> tuple:
         run("context", lambda: check_context(model, min(settings.context_probe, 0.9)))
     speed = measures.get("chars_per_s")
     if speed:
-        worst = model.max_output_tokens * 4 / speed
-        if worst > model.request_timeout_s:
+        longest = tune.output_reserve(model, cfg)
+        worst = longest * 4 / speed
+        measures["longest_answer_s"] = round(worst)
+        if model.request_timeout_s and worst > model.request_timeout_s:
             warnings.append(
-                f"speed: at about {speed:g} characters/s a full {model.max_output_tokens}-token answer takes "
-                f"about {worst:.0f}s, longer than request_timeout_s = {model.request_timeout_s:.0f}"
+                f"speed: at about {speed:g} characters/s a {longest}-token answer takes about {worst:.0f}s, "
+                f"longer than request_timeout_s = {model.request_timeout_s:.0f}"
             )
     passed = all(c["ok"] for c in checks.values())
     return passed, checks, warnings, measures
@@ -154,7 +147,7 @@ class Evidence:
             "halt": model.halt_cmd,
             "env": model.launch_env,
             "api_model": model.api_model or model.id,
-            "context_tokens": model.context_tokens,
+            "context": model.context,
             "max_output_tokens": model.max_output_tokens,
             "stream": model.stream,
             "request_extra": model.request_extra,
@@ -201,6 +194,7 @@ class Evidence:
     def record(self, model, passed: bool, checks: dict, warnings: list, measures: dict) -> dict:
         record = {
             "fingerprint": self.fingerprint(model),
+            "context_tokens": model.context,
             "verified_at": time.time(),
             "passed": passed,
             "checks": checks,

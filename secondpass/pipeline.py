@@ -13,7 +13,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from . import client, parse, prompts
+from . import client, parse, prompts, tune
 from .checks import run_checks
 from .config import SEVERITIES
 from .router import Router
@@ -333,8 +333,7 @@ class Pipeline:
             for t in tasks:
                 if t[role] and t[role] not in needed:
                     needed.append(t[role])
-        evidence = self.sup.evidence
-        missing = {m: evidence.status(self.cfg.models[m])[1] for m in needed if not evidence.valid(self.cfg.models[m])}
+        missing = {m: why for m in needed if (why := self.sup.lacks(self.cfg.models[m]))}
         self.store.set_job(self.job_id, gate={"needed": needed, "lacked_evidence": missing, "mode": mode})
         if not missing:
             if needed:
@@ -460,13 +459,19 @@ class Pipeline:
         messages = [{"role": "user", "content": text}]
         sent = messages
         invalid = transport = 0
+        shrink = 1.0
         while True:
             step = self.store.step_begin(self.job_id, t["id"], phase, t["round"], model.id)
             try:
-                reply = client.chat(model, sent, temperature)
+                reply = client.chat(model, sent, temperature, max_tokens=int(client.output_room(model, sent) * shrink))
             except client.CallError as exc:
                 self.store.step_end(step, "failed", error=str(exc))
                 self.log(f"  [{t['id']}] {phase} on {model.id}: call failed: {exc}")
+                if exc.status in (400, 413, 422) and shrink > 0.3:
+                    # Most likely prompt + answer did not fit the context: our token estimate
+                    # was too low for this text. Ask for a shorter answer and try again.
+                    shrink *= 0.6
+                    continue
                 if not exc.retryable:
                     raise StepFailed(str(exc)) from exc
                 transport += 1
@@ -503,7 +508,8 @@ class Pipeline:
 
     def _budget(self, model) -> int:
         """Rough character budget for material pasted into a prompt (about 3 characters per token)."""
-        return max(4000, (model.context_tokens - model.max_output_tokens) * 3 - 8000)
+        room = model.context - tune.output_reserve(model, self.cfg)
+        return max(4000, int(room * (model.chars_per_token or 3.0)) - 8000)
 
     @staticmethod
     def _fit(files: dict, budget: int) -> tuple:
@@ -817,7 +823,7 @@ class Pipeline:
         used += [e["detail"].get("model") for e in events if e["kind"] == "verified"]
         used = [m for m in dict.fromkeys(used) if m in self.cfg.models]
         if self.cfg.verification.mode != "off" and used:
-            lines += ["## Evidence that the models work", "", "| Model | Evidence | Checks | Load | Speed |", "|---|---|---|---|---|"]
+            lines += ["## Evidence that the models work", "", "| Model | Context | Evidence | Checks | Load | Speed |", "|---|---|---|---|---|---|"]
             notes = []
             for model_id in used:
                 state, why = self.sup.evidence.status(self.cfg.models[model_id])
@@ -825,7 +831,9 @@ class Pipeline:
                 marks = ", ".join(f"{name} {'ok' if c['ok'] else 'FAILED'}" for name, c in (record.get("checks") or {}).items())
                 load = f"{record['load_seconds']:g}s" if record.get("load_seconds") is not None else "-"
                 speed = f"{record['chars_per_s']:g} chars/s" if record.get("chars_per_s") else "-"
-                lines.append(f"| {model_id} | {state}: {why} | {marks or '-'} | {load} | {speed} |")
+                tuned = self.sup.tuned.valid(self.cfg.models[model_id]) if self.cfg.models[model_id].auto_context else None
+                context = f"{self.cfg.models[model_id].context or '?'} tokens" + (f" ({tuned['source']})" if tuned else "")
+                lines.append(f"| {model_id} | {context} | {state}: {why} | {marks or '-'} | {load} | {speed} |")
                 notes += [f"- {model_id}: {w}" for w in record.get("warnings") or []]
                 notes += [f"- {model_id}: {name} failed: {c['detail']}" for name, c in (record.get("checks") or {}).items() if not c["ok"]]
             lines += [""] + notes + ([""] if notes else [])

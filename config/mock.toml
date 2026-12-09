@@ -15,12 +15,18 @@ kind = "process"
 start_cmd = ["python3", "tools/mock_engine.py", "--port", "{port}", "--name", "{id}", "--load-seconds", "1"]
 ready_timeout_s = 30
 
+# context_tokens is "auto" by default: secondpass finds the largest context that works.
+
 [[models]]
 id = "author-a"
 engine = "mock"
 family = "a"
 base_url = "http://127.0.0.1:18101/v1"
 scores = { default = 9 }
+# Its launch command takes {context}, so secondpass tries different sizes and keeps the
+# largest that works. The fake "hardware" here cannot hold more than 40000 tokens.
+context_max = 65536
+args = ["--ctx", "{context}", "--max-ctx", "40000"]
 
 [[models]]
 id = "reviewer-b"
@@ -28,6 +34,8 @@ engine = "mock"
 family = "b"
 base_url = "http://127.0.0.1:18102/v1"
 scores = { default = 5 }
+# This one chooses its own context and reports it. secondpass confirms it with a test.
+args = ["--ctx", "32000", "--report-ctx"]
 
 [checks]
 code = [["python3", "-m", "py_compile", "{files:.py}"]]

@@ -11,6 +11,12 @@ Flags let you inject the failures the orchestrator must survive:
   --bad-canary         come up but answer the canary prompt wrongly
   --garbage N          the first N real answers are unusable text
   --die-file F --die-after N   crash once, on the Nth real request
+  --ctx N              context window in tokens (a token is 4 characters here). Prompts that
+                       do not fit, or leave no room for max_tokens, get HTTP 400
+  --truncate           with --ctx: silently drop the start of prompts that do not fit
+  --max-ctx N          the "hardware limit": refuse to start if --ctx is larger than this
+  --report-ctx         tell clients the context size at /props, like llama.cpp does
+  --no-usage           do not report token counts
   --ctx-chars N        behave like a server whose context window is too small: only the
                        last N characters of a prompt are seen
   --bad-json           cannot return the JSON object the verification asks for
@@ -81,7 +87,7 @@ PLAN = {
 
 OPTS = None
 COUNT = {"real": 0}
-ADMIN = {"loaded": None, "history": []}  # for engines that load/unload through an HTTP API
+ADMIN = {"loaded": None, "history": [], "max_tokens_seen": []}  # for engines that load/unload through an HTTP API
 
 
 def block(path: str, content: str, notes: str = "mock") -> str:
@@ -100,6 +106,8 @@ def answer(prompt: str) -> str:
     if phase == "verifyfiles":
         wanted = re.search(r"file named (\S+) whose only content is the line: (\S+)", prompt)
         return block(wanted.group(1), wanted.group(2) + "\n") if wanted else "?"
+    if phase == "verifytokens":
+        return "ok"
     if phase == "verifycontext":
         phrase = re.search(r"The passphrase is (\S+)\. Remember it", prompt)
         return phrase.group(1) if phrase else "I do not know."
@@ -163,6 +171,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"data": [{"id": OPTS.name}]})
         elif self.path == "/admin/state":
             self._json(ADMIN)
+        elif self.path == "/props" and OPTS.report_ctx:
+            self._json({"default_generation_settings": {"n_ctx": OPTS.ctx}})
         elif self.path == "/admin/ps":
             self._json({"models": [{"name": ADMIN["loaded"]}] if ADMIN["loaded"] else []})
         else:
@@ -179,13 +189,24 @@ class Handler(BaseHTTPRequestHandler):
         if not anthropic and not self.path.endswith("/chat/completions"):
             return self._json({"error": "not found"}, 404)
         prompt = "\n".join(m["content"] for m in body.get("messages", []) if m.get("role") == "user")
+        tokens = (len(prompt) + 3) // 4
+        ADMIN["max_tokens_seen"].append(body.get("max_tokens"))
+        if OPTS.ctx:
+            if tokens > OPTS.ctx and OPTS.truncate:
+                prompt = prompt[-OPTS.ctx * 4 :]
+            elif tokens > OPTS.ctx:
+                return self._json({"error": f"prompt has {tokens} tokens, context length is {OPTS.ctx}"}, 400)
+            elif tokens + int(body.get("max_tokens") or 0) > OPTS.ctx:
+                return self._json({"error": "prompt plus max_tokens exceeds the context length"}, 400)
         if OPTS.ctx_chars:
             prompt = prompt[-OPTS.ctx_chars :]
         text = answer(prompt)
+        usage = {} if OPTS.no_usage else {"prompt_tokens": tokens, "completion_tokens": (len(text) + 3) // 4}
         if not body.get("stream"):
             if anthropic:
-                return self._json({"content": [{"type": "text", "text": text}], "stop_reason": "end_turn"})
-            return self._json({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]})
+                counts = {"input_tokens": usage["prompt_tokens"], "output_tokens": usage["completion_tokens"]} if usage else {}
+                return self._json({"content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "usage": counts})
+            return self._json({"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}], "usage": usage})
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -215,6 +236,11 @@ def main():
     p.add_argument("--garbage", type=int, default=0)
     p.add_argument("--die-file")
     p.add_argument("--die-after", type=int, default=0)
+    p.add_argument("--ctx", type=int, default=0)
+    p.add_argument("--truncate", action="store_true")
+    p.add_argument("--max-ctx", type=int, default=0)
+    p.add_argument("--report-ctx", action="store_true")
+    p.add_argument("--no-usage", action="store_true")
     p.add_argument("--ctx-chars", type=int, default=0)
     p.add_argument("--bad-json", action="store_true")
     p.add_argument("--lazy", action="store_true")
@@ -227,6 +253,9 @@ def main():
             Path(OPTS.fail_file).write_text(str(left - 1))
             print(f"mock engine {OPTS.name}: simulated load failure ({left - 1} more to come)", flush=True)
             sys.exit(1)
+    if OPTS.max_ctx and OPTS.ctx > OPTS.max_ctx:
+        print(f"mock engine {OPTS.name}: out of memory: cannot allocate a {OPTS.ctx}-token context", flush=True)
+        sys.exit(1)
     time.sleep(OPTS.load_seconds)
     server = ThreadingHTTPServer(("127.0.0.1", OPTS.port), Handler)
     print(f"mock engine {OPTS.name} listening on 127.0.0.1:{OPTS.port}", flush=True)

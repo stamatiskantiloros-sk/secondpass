@@ -14,6 +14,11 @@
 #   shared servers:  loaded_url = a JSON listing of what is loaded now, or
 #                    loaded_cmd = a command that exits 0 if this model is loaded
 #
+# Context size: put {context} where the engine takes its context size and secondpass will
+# find the largest value that works on your hardware (the model then needs context_max).
+# Engines that choose the context themselves are measured instead; context_url can point
+# at a JSON page where the server reports it.
+#
 # Flags and ports below follow each project's documentation at the time of writing.
 # Engines change quickly: run the command by hand once, then `secondpass doctor --swap-test`.
 
@@ -21,15 +26,15 @@
 [engines.llamacpp]
 kind = "process"
 base_url = "http://127.0.0.1:8103/v1"
-start_cmd = ["llama-server", "--host", "127.0.0.1", "--port", "{port}", "--n-gpu-layers", "999"]
-# per model:  args = ["--model", "/models/some-model.gguf", "--ctx-size", "32768"]
+start_cmd = ["llama-server", "--host", "127.0.0.1", "--port", "{port}", "--n-gpu-layers", "999", "--ctx-size", "{context}"]
+# per model:  args = ["--model", "/models/some-model.gguf"]   and   context_max = 131072
 
 # ---- vLLM --------------------------------------------------------------------
 [engines.vllm]
 kind = "process"
 base_url = "http://127.0.0.1:8104/v1"
 start_cmd = ["vllm", "serve"]
-# per model:  args = ["org/model-name", "--port", "{port}", "--served-model-name", "{api_model}"]
+# per model:  args = ["org/model-name", "--port", "{port}", "--served-model-name", "{api_model}", "--max-model-len", "{context}"]
 
 # ---- Ollama (daemon already running; models loaded and unloaded over its API) ---
 [engines.ollama]
@@ -38,13 +43,14 @@ base_url = "http://127.0.0.1:11434/v1"
 load_request = { url = "http://127.0.0.1:11434/api/generate", body = { model = "{api_model}", keep_alive = -1 } }
 unload_request = { url = "http://127.0.0.1:11434/api/generate", body = { model = "{api_model}", keep_alive = 0 } }
 loaded_url = "http://127.0.0.1:11434/api/ps"       # lists the models in memory right now
+context_url = "http://127.0.0.1:11434/api/ps"      # ... and the context each one was loaded with
 # per model:  api_model = "qwen3:32b"
 
 # ---- LM Studio (run `lms server start` once; models loaded with the lms CLI) ---
 [engines.lmstudio]
 kind = "command"
 base_url = "http://127.0.0.1:1234/v1"
-start_cmd = ["lms", "load", "{api_model}", "--gpu", "max", "-y"]
+start_cmd = ["lms", "load", "{api_model}", "--gpu", "max", "--context-length", "{context}", "-y"]
 stop_cmd = ["lms", "unload", "--all"]
 loaded_cmd = ["sh", "-c", "lms ps | grep -qF '{api_model}'"]
 # per model:  api_model = "the-model-key-from-lms-ls"

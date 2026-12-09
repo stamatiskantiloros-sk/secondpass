@@ -15,6 +15,7 @@ from pathlib import Path
 from .config import ConfigError, load
 from .engines import ps_token
 from .evidence import Evidence
+from .tune import apply_all
 from .pipeline import Pipeline, reset_for_retry
 from .router import Router
 from .store import Store
@@ -283,11 +284,19 @@ def cmd_models(args) -> int:
     cfg = load(args.config)
     router = Router(cfg)
     print(f"scoper: {cfg.routing.scoper}   routing mode: {cfg.routing.mode}\n")
-    evidence = Evidence(cfg)
+    evidence, tuned = Evidence(cfg), apply_all(cfg)
     for m in cfg.models.values():
         state = "" if m.enabled else "  (disabled)"
         print(f"{m.id}{state}: engine {m.engine.name} [{m.engine.kind}, {m.engine.api}], family {router.family(m)}, "
-              f"context {m.context_tokens}, scores {m.scores}")
+              f"scores {m.scores}")
+        if not m.auto_context:
+            print(f"    context: {m.context} tokens (fixed in the config)")
+        elif m.context:
+            print(f"    context: {m.context} tokens ({tuned.valid(m)['source']})")
+        else:
+            print("    context: not measured yet ('verify' or the first job will find the largest that works)")
+        answer = f"up to {m.max_output_tokens} tokens" if isinstance(m.max_output_tokens, int) else "all the room left in the context"
+        print(f"    answers: {answer}")
         if cfg.verification.mode != "off":
             status, why = evidence.status(m)
             print(f"    evidence: {status} ({why})")
@@ -342,12 +351,14 @@ def cmd_verify(args) -> int:
         for model_id in wanted:
             print(f"\n{model_id}")
             try:
-                sup.ensure(model_id, reverify=True)
+                sup.ensure(model_id, reverify=True, retune=getattr(args, "retune", False))
             except SwapError as exc:
                 failed.append(model_id)
                 print(f"  FAILED  {exc}")
                 continue
             record = sup.evidence.get(model_id) or {}
+            measured = sup.tuned.valid(cfg.models[model_id]) if cfg.models[model_id].auto_context else None
+            print(f"  context {cfg.models[model_id].context} tokens" + (f" ({measured['source']})" if measured else " (fixed in the config)"))
             for name, check in record.get("checks", {}).items():
                 print(f"  ok      {name}: {check['detail']}")
             if record.get("load_seconds") is not None:
@@ -449,6 +460,7 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("verify", parents=[common], help="load models, test them, and record evidence that they work")
     p.add_argument("models", nargs="*", help="model ids (default: every enabled model)")
+    p.add_argument("--retune", action="store_true", help="measure the largest workable context again, even if one is on file")
     p.set_defaults(fn=cmd_verify)
 
     p = sub.add_parser("unload", parents=[common], help="stop whichever model is loaded")
@@ -464,3 +476,9 @@ def main(argv=None) -> int:
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
         return 1
+    except BrokenPipeError:  # output was piped into something that stopped reading
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        return 0
