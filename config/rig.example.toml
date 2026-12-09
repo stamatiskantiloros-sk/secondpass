@@ -35,12 +35,20 @@ scoper = "qwen-flash"          # plans the job; often doubles as the second-pass
 task_types = ["code", "writing", "analysis", "general"]
 default_type = "general"
 mode = "table"                 # "table": the scores below decide. "scoper": the scoper may also propose models.
-reuse_margin = 1.0             # prefer the scoper as reviewer if it scores within this margin of the best
+reuse_margin = 1.0             # a model that is already loaded is preferred if it scores within this margin of the best
+prefer_loaded = true           # let an already-loaded model scope, and win routing ties, to save switches
 allow_self_review = false      # false: with no second model available a task is flagged, never self-reviewed
 # Pin a pairing for a task type:
 # [routing.overrides.code]
 # author = "deepseek-flash"
 # reviewer = "qwen-flash"
+
+# ----------------------------------------------------------- discovery
+# Every run first looks at what is already loaded and how full the hardware is.
+[discovery]
+enabled = true
+canary = true                  # a model found serving must also answer the canary before it is trusted
+stop_adopted = true            # false: never stop a model that was started outside secondpass
 
 [sampling]
 scope = 0.2
@@ -62,6 +70,8 @@ kind = "process"               # secondpass starts it, watches it and kills it
 api = "openai"
 base_url = "http://127.0.0.1:8101/v1"
 ready_path = "/models"         # GET base_url + ready_path must answer 2xx
+                               # the same address is asked "which model do you hold?" when a job starts,
+                               # so api_model below must match the name the server lists there
 start_cmd = ["/home/you/llm/start-strata.sh", "{port}"]
 ready_timeout_s = 1200
 stop_timeout_s = 90
@@ -86,7 +96,7 @@ id = "qwen-flash"
 engine = "strata"
 family = "qwen"
 api_model = "qwen3.8-flash-next"       # the name the engine expects in API requests
-scores = { code = 7, writing = 7, analysis = 8, general = 7 }
+scores = { code = 7, writing = 7, analysis = 8, general = 7, scope = 8 }   # scope: how good it is at planning
 review_scores = { code = 8 }
 context_tokens = 32768
 max_output_tokens = 6000
@@ -100,7 +110,7 @@ id = "deepseek-flash"
 engine = "maya"
 family = "deepseek"
 api_model = "deepseek-v4.1-flash-maya-s"
-scores = { code = 9, writing = 6, analysis = 7, general = 7 }
+scores = { code = 9, writing = 6, analysis = 7, general = 7, scope = 6 }
 context_tokens = 32768
 max_output_tokens = 6000
 request_timeout_s = 5400

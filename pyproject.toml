@@ -1,6 +1,6 @@
 [project]
 name = "secondpass"
-version = "0.1.0"
+version = "0.2.0"
 description = "Scope, delegate and adversarially review work on local models, one model loaded at a time."
 readme = "README.md"
 requires-python = ">=3.11"

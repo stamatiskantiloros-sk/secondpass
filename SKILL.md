@@ -19,8 +19,12 @@ Run every command from this folder. Python 3.11+ is the only requirement.
    To demonstrate without GPUs, use `--config config/mock.toml`.
 2. Run `python3 -m secondpass doctor --config <config>`. If it reports problems, show them
    to the user and stop.
-3. The rig must be free. If you yourself are a model running on the same hardware, say so
-   and stop: starting a job would unload you.
+3. `python3 -m secondpass hardware --config <config>` shows what is loaded right now. A
+   configured model that is already being served is fine: the job detects it, uses it
+   first and plans around it. If the output notes GPU memory in use by something the
+   config does not describe, tell the user before starting; secondpass will not stop it.
+4. If you yourself are a model running on the same hardware, say so and stop: a job
+   would unload you as soon as it needs a different model.
 
 ## Running a job
 

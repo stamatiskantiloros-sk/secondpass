@@ -150,6 +150,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"data": [{"id": OPTS.name}]})
         elif self.path == "/admin/state":
             self._json(ADMIN)
+        elif self.path == "/admin/ps":
+            self._json({"models": [{"name": ADMIN["loaded"]}] if ADMIN["loaded"] else []})
         else:
             self._json({"error": "not found"}, 404)
 

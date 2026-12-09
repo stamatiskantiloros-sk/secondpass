@@ -1,5 +1,10 @@
 """Keeps exactly one model loaded and makes every switch verifiable.
 
+Before anything is loaded, the supervisor looks at what is already there: the engine a
+previous run left behind, any configured model that is being served right now (whoever
+started it), and how full the GPUs and RAM are. A model found serving is adopted and used
+as it is; it is only stopped when a switch to another model actually needs the hardware.
+
 A switch is: stop the old engine, confirm the hardware was actually released, start the
 new engine, wait until it answers, then send a canary prompt with a known answer. Any
 failure is retried a bounded number of times; after that the model is marked unavailable
@@ -13,7 +18,11 @@ import subprocess
 import time
 
 from . import client
-from .engines import EngineError, kill_group, make_engine
+from .engines import EngineError, kill_pid, make_engine
+
+
+def origin(loaded_by) -> str:
+    return "started by secondpass" if loaded_by == "secondpass" else "started outside secondpass"
 
 
 class SwapError(Exception):
@@ -21,18 +30,20 @@ class SwapError(Exception):
 
 
 class Supervisor:
-    def __init__(self, cfg, store=None, job_id=None, log=print):
+    def __init__(self, cfg, store=None, job_id=None, log=print, manage: bool = True):
+        """manage=False only looks: it never stops or cleans up anything (for status commands)."""
         self.cfg = cfg
         self.store = store
         self.job_id = job_id
         self.log = log
         self.state_file = cfg.state_dir / "engine.json"
         self.engine = None
+        self.strays = []  # other models found serving alongside the loaded one
         self.unavailable = {}  # model id -> reason
         self.loads = 0
         self._warned = set()
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
-        self._adopt()
+        self._adopt(cleanup=manage)
 
     @property
     def current_id(self):
@@ -53,6 +64,7 @@ class Supervisor:
             started = time.time()
             try:
                 self._unload()
+                self._stop_strays()
                 if model.engine.kind != "external":
                     self._wait_released()
                 self.log(f"loading {model_id} (attempt {attempt})")
@@ -83,34 +95,128 @@ class Supervisor:
         self.unavailable[model_id] = reason
         self._event("model_unavailable", model=model_id, reason=reason)
 
-    def unload(self) -> None:
-        self._unload(force=True)
+    def unload(self, explicit: bool = False) -> None:
+        """Free the hardware. A model that was already running before secondpass came along
+        is left as it was found, unless the user asked for the unload explicitly."""
+        if self.engine is not None and self.engine.foreign and not explicit:
+            self.log(f"leaving {self.current_id} loaded: it was already running before this job")
+            return
+        self._unload(force=True, explicit=explicit)
+
+    # looking at what is already there -------------------------------------
+    def snapshot(self) -> dict:
+        """What is loaded and how full the hardware is. Changes nothing."""
+        rel = self.cfg.release
+        snap = {
+            "loaded": self.current_id,
+            "loaded_by": None,
+            "found_serving": [],
+            "address_in_use": {},
+            "gpu_used_mb": None,
+            "ram_available_mb": None,
+            "notes": [],
+        }
+        if self.engine is not None:
+            snap["loaded_by"] = "outside secondpass" if self.engine.foreign else "secondpass"
+        if rel.gpu_query_cmd:
+            snap["gpu_used_mb"], _ = self._query(rel.gpu_query_cmd, "GPU")
+        snap["ram_available_mb"], _ = self._ram_available()
+        for model in self.cfg.enabled_models():
+            if model.id == self.current_id:
+                continue
+            try:
+                state, detail = make_engine(model, self.cfg).probe()
+            except EngineError as exc:
+                state, detail = "down", str(exc)
+            if state == "serving" and self.cfg.discovery.canary:
+                try:
+                    self._canary(model)
+                except EngineError as exc:
+                    state, detail = "other", f"it answers but failed the canary ({exc})"
+            if state == "serving":
+                snap["found_serving"].append(model.id)
+            elif state == "other":
+                snap["address_in_use"][model.id] = detail
+                snap["notes"].append(
+                    f"the address configured for {model.id} is in use by something else ({detail}); "
+                    "secondpass will not use or stop it, and that model cannot start there until it is gone"
+                )
+        used = snap["gpu_used_mb"]
+        if used and max(used) > rel.gpu_used_mb_max and not snap["loaded"] and not snap["found_serving"]:
+            snap["notes"].append(
+                f"the GPUs are in use (up to {max(used)} MB on one card) by something this config does not "
+                f"describe; a model load will wait {rel.timeout_s:.0f}s for it to clear and then fail"
+            )
+        return snap
+
+    def discover(self) -> dict:
+        """Take stock before a run, and adopt a configured model that is already being served."""
+        snap = self.snapshot()
+        found = list(snap["found_serving"])
+        self.strays = []
+        if found and self.engine is None:
+            scoper = self.cfg.routing.scoper
+            keep = scoper if scoper in found else found[0]
+            engine = make_engine(self.cfg.models[keep], self.cfg)
+            engine.adopt_running()
+            self.engine = engine
+            self.state_file.write_text(json.dumps(engine.record()))
+            found.remove(keep)
+            snap["loaded"], snap["loaded_by"] = keep, "outside secondpass"
+            self._event("adopted", model=keep)
+        for model_id in found:
+            stray = make_engine(self.cfg.models[model_id], self.cfg)
+            stray.adopt_running()
+            self.strays.append(stray)
+        if found:
+            fate = (
+                "it will be stopped before the first switch to another model"
+                if self.cfg.discovery.stop_adopted
+                else "discovery.stop_adopted is false, so no other model can load until you stop it"
+            )
+            snap["notes"].append(f"also being served: {', '.join(found)}; {fate}")
+        if snap["loaded"]:
+            self.log(f"already loaded: {snap['loaded']} ({origin(snap['loaded_by'])}); it will be used first")
+        else:
+            self.log("nothing is loaded yet")
+        if snap["gpu_used_mb"] is not None:
+            self.log(f"GPU memory in use (MB): {snap['gpu_used_mb']}; RAM available (MB): {snap['ram_available_mb']}")
+        for note in snap["notes"]:
+            self.log(f"note: {note}")
+        self._event("hardware", **snap)
+        return snap
 
     # internals ------------------------------------------------------------
     def _event(self, kind: str, **detail) -> None:
         if self.store is not None and self.job_id:
             self.store.event(self.job_id, kind, **detail)
 
-    def _adopt(self) -> None:
-        """Pick up an engine left running by an earlier run, or clean up what is left of it."""
+    def _adopt(self, cleanup: bool) -> None:
+        """Pick up the engine recorded by an earlier run, or clean up what is left of it."""
         try:
             record = json.loads(self.state_file.read_text())
         except (OSError, ValueError):
             return
         model = self.cfg.models.get(record.get("model"))
         if model is None:
-            self.log(f"a previous run left {record.get('model')!r} loaded, which is not in this config; stopping it")
-            kill_group(record.get("pid"), record.get("token", ""), 30)
-            self.state_file.unlink(missing_ok=True)
+            if cleanup:
+                self.log(f"a previous run left {record.get('model')!r} loaded, which is not in this config; stopping it")
+                if not record.get("foreign"):
+                    kill_pid(record.get("pid"), record.get("token", ""), 30, group=True)
+                self.state_file.unlink(missing_ok=True)
             return
         try:
             engine = make_engine(model, self.cfg, record)
         except EngineError:
-            self.state_file.unlink(missing_ok=True)
+            if cleanup:
+                self.state_file.unlink(missing_ok=True)
             return
         if engine.alive() is not False and engine.is_ready():
             self.engine = engine
-            self.log(f"{model.id} is already loaded; reusing it")
+            if cleanup:
+                self.log(f"{model.id} is already loaded; reusing it")
+            return
+        if not cleanup:
             return
         try:
             engine.stop()
@@ -121,10 +227,23 @@ class Supervisor:
     def _healthy(self) -> bool:
         return self.engine is not None and self.engine.alive() is not False and self.engine.is_ready()
 
-    def _unload(self, force: bool = False) -> None:
-        engine, self.engine = self.engine, None
+    def _may_stop(self, engine) -> bool:
+        return not engine.foreign or self.cfg.discovery.stop_adopted
+
+    def _unload(self, force: bool = False, explicit: bool = False) -> None:
+        engine = self.engine
         if engine is None:
             return
+        if not explicit and not self._may_stop(engine):
+            if force:
+                return  # leave it exactly as it is
+            raise EngineError(
+                f"{engine.model.id} was already running before secondpass started and discovery.stop_adopted "
+                "is false, so it will not be stopped; stop it yourself to let another model load"
+            )
+        if engine.foreign:
+            self.log(f"stopping {engine.model.id} (it was started outside secondpass) to free the hardware")
+        self.engine = None
         try:
             engine.stop()
         except EngineError:
@@ -132,6 +251,17 @@ class Supervisor:
                 raise
         finally:
             self.state_file.unlink(missing_ok=True)
+
+    def _stop_strays(self) -> None:
+        for stray in list(self.strays):
+            if not self._may_stop(stray):
+                raise EngineError(
+                    f"{stray.model.id} is also loaded (started outside secondpass) and discovery.stop_adopted "
+                    "is false; stop it yourself to let another model load"
+                )
+            self.log(f"stopping {stray.model.id}, which was also being served, to free the hardware")
+            stray.stop()
+            self.strays.remove(stray)
 
     def _start(self, model) -> None:
         engine = make_engine(model, self.cfg)
@@ -175,6 +305,18 @@ class Supervisor:
             return None, f"{what} query printed no numbers"
         return numbers, ""
 
+    def _ram_available(self):
+        rel = self.cfg.release
+        if rel.ram_query_cmd:
+            numbers, err = self._query(rel.ram_query_cmd, "RAM")
+            return (numbers[0] if numbers else None), err
+        try:
+            with open("/proc/meminfo") as fh:
+                match = re.search(r"MemAvailable:\s+(\d+) kB", fh.read())
+            return (int(match.group(1)) // 1024 if match else None), "cannot read MemAvailable"
+        except OSError:
+            return None, "cannot read /proc/meminfo; set release.ram_query_cmd"
+
     def _skipped(self, problem: str) -> list:
         if self.cfg.release.strict:
             return [problem]
@@ -193,18 +335,7 @@ class Supervisor:
             elif max(used) > rel.gpu_used_mb_max:
                 problems.append(f"a GPU still has {max(used)} MB in use (limit {rel.gpu_used_mb_max})")
         if rel.ram_available_mb_min:
-            free, err = None, ""
-            if rel.ram_query_cmd:
-                numbers, err = self._query(rel.ram_query_cmd, "RAM")
-                free = numbers[0] if numbers else None
-            else:
-                try:
-                    with open("/proc/meminfo") as fh:
-                        match = re.search(r"MemAvailable:\s+(\d+) kB", fh.read())
-                    free = int(match.group(1)) // 1024 if match else None
-                except OSError:
-                    free = None
-                err = "cannot read /proc/meminfo; set release.ram_query_cmd"
+            free, err = self._ram_available()
             if free is None:
                 problems += self._skipped(err)
             elif free < rel.ram_available_mb_min:

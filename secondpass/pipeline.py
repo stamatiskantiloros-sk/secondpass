@@ -17,7 +17,7 @@ from . import client, parse, prompts
 from .checks import run_checks
 from .config import SEVERITIES
 from .router import Router
-from .supervisor import Supervisor, SwapError
+from .supervisor import Supervisor, SwapError, origin
 
 ACTIVE = ("draft", "review")
 SETTLED = ("done", "flagged")
@@ -175,6 +175,10 @@ class Pipeline:
     def run(self) -> str:
         self.store.set_job(self.job_id, status="running")
         try:
+            if self.cfg.discovery.enabled:
+                # Look before touching anything: what is loaded, by whom, how full the hardware is.
+                key = "hardware_at_resume" if "hardware_at_start" in self.job["meta"] else "hardware_at_start"
+                self.store.set_job(self.job_id, **{key: self.sup.discover()})
             if not self.store.tasks(self.job_id):
                 self._scope()
             if self.store.job(self.job_id)["meta"].get("plan_only"):
@@ -208,6 +212,7 @@ class Pipeline:
             plan = self._scope_with_model()
         honour = bool(supplied) or self.cfg.routing.mode == "scoper"
         rt = self.cfg.routing
+        self.router.warm = self.sup.current_id  # whatever is loaded now is the cheapest model to use next
         tasks = []
         for raw in plan["tasks"]:
             ttype = raw.get("type") if raw.get("type") in rt.task_types else rt.default_type
@@ -256,8 +261,20 @@ class Pipeline:
     def _scope_with_model(self) -> dict:
         rt = self.cfg.routing
         order = [rt.scoper]
+        loaded = self.sup.current_id
+        if rt.prefer_loaded and loaded and loaded != rt.scoper and self.cfg.models[loaded].enabled:
+            # A model is already loaded. Let it do the scoping if it is as good at it as the
+            # configured scoper (the "scope" score, within reuse_margin); that saves a switch.
+            gap = self.router.score(self.cfg.models[rt.scoper], "author", "scope") - self.router.score(
+                self.cfg.models[loaded], "author", "scope"
+            )
+            if gap <= rt.reuse_margin:
+                self.log(f"scoping with {loaded} because it is already loaded (configured scoper: {rt.scoper})")
+                order.insert(0, loaded)
+            else:
+                self.log(f"{loaded} is loaded, but {rt.scoper} scores {gap:g} higher for scoping; switching")
         fallback = self.cfg.models[rt.scoper].fallback
-        if fallback:
+        if fallback and fallback not in order:
             order.append(fallback)
         order += [m.id for m in self.cfg.enabled_models() if m.id not in order]
         text = prompts.render(
@@ -706,6 +723,21 @@ class Pipeline:
         lines += ["## Problem", "", job["problem"].strip(), ""]
         if meta.get("summary"):
             lines += [f"**Plan:** {meta['summary']}", ""]
+        for key, title in (("hardware_at_start", "Hardware when the job started"), ("hardware_at_resume", "Hardware at the last resume")):
+            snap = meta.get(key)
+            if not snap:
+                continue
+            lines += [f"## {title}", ""]
+            if snap.get("loaded"):
+                lines.append(f"- Already loaded: {snap['loaded']} ({origin(snap['loaded_by'])}). It was used first.")
+            else:
+                lines.append("- No model was loaded.")
+            if snap.get("gpu_used_mb") is not None:
+                lines.append(f"- GPU memory in use (MB): {snap['gpu_used_mb']}")
+            if snap.get("ram_available_mb") is not None:
+                lines.append(f"- RAM available (MB): {snap['ram_available_mb']}")
+            lines += [f"- Note: {note}" for note in snap.get("notes") or []]
+            lines.append("")
         if tasks:
             lines += ["## Tasks", "", "| Task | Type | Author | Second pass | Rounds | Result |", "|---|---|---|---|---|---|"]
             for t in tasks:

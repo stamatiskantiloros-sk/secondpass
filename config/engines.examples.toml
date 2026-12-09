@@ -8,6 +8,12 @@
 # Plus: api = "openai" | "anthropic", and adapter = "module:Class" for anything else
 # (examples/custom_adapter.py).
 #
+# "Is this model loaded right now?" (asked when a job starts, so a model that is already
+# serving gets used instead of reloaded):
+#   process engines: answered from the model's own address, nothing to configure
+#   shared servers:  loaded_url = a JSON listing of what is loaded now, or
+#                    loaded_cmd = a command that exits 0 if this model is loaded
+#
 # Flags and ports below follow each project's documentation at the time of writing.
 # Engines change quickly: run the command by hand once, then `secondpass doctor --swap-test`.
 
@@ -31,6 +37,7 @@ kind = "http"
 base_url = "http://127.0.0.1:11434/v1"
 load_request = { url = "http://127.0.0.1:11434/api/generate", body = { model = "{api_model}", keep_alive = -1 } }
 unload_request = { url = "http://127.0.0.1:11434/api/generate", body = { model = "{api_model}", keep_alive = 0 } }
+loaded_url = "http://127.0.0.1:11434/api/ps"       # lists the models in memory right now
 # per model:  api_model = "qwen3:32b"
 
 # ---- LM Studio (run `lms server start` once; models loaded with the lms CLI) ---
@@ -39,6 +46,7 @@ kind = "command"
 base_url = "http://127.0.0.1:1234/v1"
 start_cmd = ["lms", "load", "{api_model}", "--gpu", "max", "-y"]
 stop_cmd = ["lms", "unload", "--all"]
+loaded_cmd = ["sh", "-c", "lms ps | grep -qF '{api_model}'"]
 # per model:  api_model = "the-model-key-from-lms-ls"
 
 # ---- Unsloth (serves OpenAI and Anthropic dialects; needs its API key) ----------
@@ -55,6 +63,7 @@ start_cmd = ["unsloth", "run", "--model", "{api_model}"]
 [engines.proxy]
 kind = "external"
 base_url = "http://127.0.0.1:9292/v1"
+# loaded_url = "http://127.0.0.1:9292/running"     # llama-swap lists its running models here
 
 # ---- The rig is another machine: drive it over ssh with systemd units -----------
 # One unit per model on the rig; give the units Conflicts= on each other so only one
@@ -64,6 +73,7 @@ kind = "command"
 base_url = "http://rig.lan:8101/v1"
 start_cmd = ["ssh", "rig", "systemctl", "--user", "start", "llm-{id}.service"]
 stop_cmd = ["ssh", "rig", "systemctl", "--user", "stop", "llm-{id}.service"]
+loaded_cmd = ["ssh", "rig", "systemctl", "--user", "is-active", "--quiet", "llm-{id}.service"]
 
 # ---- An engine with an Anthropic-style API only ---------------------------------
 [engines.messages_only]

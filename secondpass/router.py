@@ -8,8 +8,13 @@ from __future__ import annotations
 
 
 class Router:
-    def __init__(self, cfg):
+    def __init__(self, cfg, warm=None):
         self.cfg = cfg
+        self.warm = warm  # the model that is loaded while routing happens, if any
+
+    def _near(self, candidate, best, role: str, ttype: str) -> bool:
+        margin = self.cfg.routing.reuse_margin
+        return self.score(candidate, role, ttype) >= self.score(best, role, ttype) - margin
 
     @staticmethod
     def family(model) -> str:
@@ -34,7 +39,13 @@ class Router:
         if self._usable(override, exclude):
             return override
         ranked = self.ranked("author", ttype, exclude)
-        return ranked[0].id if ranked else None
+        if not ranked:
+            return None
+        # A model that is already loaded saves a switch: use it when it is as good (within the margin).
+        warm = next((m for m in ranked if m.id == self.warm), None)
+        if warm and self.cfg.routing.prefer_loaded and self._near(warm, ranked[0], "author", ttype):
+            return warm.id
+        return ranked[0].id
 
     def pick_reviewer(self, ttype: str, author: str, exclude=()):
         override = self.cfg.routing.overrides.get(ttype, {}).get("reviewer")
@@ -51,11 +62,12 @@ class Router:
             if not pool:
                 continue
             best = pool[0]
-            scoper = next((m for m in pool if m.id == self.cfg.routing.scoper), None)
-            margin = self.cfg.routing.reuse_margin
-            # The scoper is usually still loaded, so prefer it when it is as good (within the margin).
-            if scoper and self.score(scoper, "reviewer", ttype) >= self.score(best, "reviewer", ttype) - margin:
-                return scoper.id
+            # The model that did the scoping (or was already loaded) is the cheapest to come
+            # back to, so prefer it when it is as good (within the margin).
+            preferred = self.warm or self.cfg.routing.scoper
+            reuse = next((m for m in pool if m.id == preferred), None)
+            if reuse and self._near(reuse, best, "reviewer", ttype):
+                return reuse.id
             return best.id
         return None
 

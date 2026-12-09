@@ -11,6 +11,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -120,6 +121,141 @@ class PipelineTests(unittest.TestCase):
         rig = Rig(self.tmp, models, scoper, **kw)
         self.rigs.append(rig)
         return rig
+
+    def preload(self, rig, model_id, name=None):
+        """Start a model by hand, the way a user might before launching a job."""
+        port = urlparse(rig.cfg.models[model_id].url).port
+        server = subprocess.Popen(
+            [sys.executable, str(MOCK), "--port", str(port), "--name", name or model_id], stdout=subprocess.DEVNULL
+        )
+        self.addCleanup(lambda: (server.kill(), server.wait()))
+        for _ in range(100):
+            if client.http_ok(rig.cfg.models[model_id].url + "/models"):
+                break
+            time.sleep(0.05)
+        return server
+
+    # ---- models that are already loaded when a job starts ----------------------------
+
+    def test_model_already_serving_is_used_first_and_stopped_only_when_a_switch_needs_it(self):
+        rig = self.rig([AUTHOR, REVIEWER])  # the configured scoper is beta
+        server = self.preload(rig, "alpha")
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        start = rig.store.job(job)["meta"]["hardware_at_start"]
+        self.assertEqual((start["loaded"], start["loaded_by"]), ("alpha", "outside secondpass"))
+        self.assertEqual(rig.steps(job, "scope")[0]["model"], "alpha", "the loaded model should do the scoping")
+        # alpha was already there, so the whole job needs one load instead of three
+        self.assertEqual([e["detail"]["model"] for e in rig.events(job, "load_ok")], ["beta"])
+        self.assertIsNotNone(server.wait(timeout=10), "alpha had to be stopped to make room for beta")
+        report = (rig.cfg.state_dir / "jobs" / job / "REPORT.md").read_text()
+        self.assertIn("Already loaded: alpha (started outside secondpass)", report)
+        self.assertEqual((rig.workspace(job) / "fizzbuzz.py").read_text(), mock_engine.GOOD)
+
+    def test_configured_scoper_wins_when_it_scores_higher_for_scoping(self):
+        rig = self.rig([dict(AUTHOR, scores={"default": 9, "scope": 2}), dict(REVIEWER, scores={"default": 5, "scope": 8})])
+        self.preload(rig, "alpha")
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual(rig.steps(job, "scope")[0]["model"], "beta")
+        self.assertEqual([e["detail"]["model"] for e in rig.events(job, "load_ok")], ["beta", "alpha", "beta"])
+
+    def test_model_already_serving_is_left_running_if_the_job_never_switched(self):
+        rig = self.rig([AUTHOR], scoper="alpha", routing="allow_self_review = true")
+        server = self.preload(rig, "alpha")
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        self.assertEqual(rig.events(job, "load_ok"), [], "nothing needed loading")
+        self.assertIsNone(server.poll(), "a model the user started must be left as it was found")
+        self.assertTrue(json.loads((rig.cfg.state_dir / "engine.json").read_text())["foreign"])
+        # an explicit unload is the user's own decision, so it does stop it
+        sup = Supervisor(rig.cfg, None, None, log=lambda _m: None)
+        sup.unload(explicit=True)
+        self.assertIsNotNone(server.wait(timeout=10))
+
+    def test_stop_adopted_false_never_stops_the_users_model(self):
+        rig = self.rig([AUTHOR, REVIEWER], extra="[discovery]\nstop_adopted = false\n")
+        server = self.preload(rig, "alpha")
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "blocked", rig.log)
+        self.assertIsNone(server.poll())
+        self.assertIn("stop_adopted", rig.events(job, "load_failed")[0]["detail"]["error"])
+        for t in rig.store.tasks(job):
+            self.assertEqual(t["blocked_from"], "review")
+            self.assertTrue(t["files"], "work done on the loaded model is kept")
+
+    def test_address_in_use_by_an_unknown_model_is_reported_and_left_alone(self):
+        rig = self.rig([AUTHOR, REVIEWER])
+        server = self.preload(rig, "alpha", name="somebody-elses-model")
+        snap = Supervisor(rig.cfg, None, None, log=lambda _m: None, manage=False).snapshot()
+        self.assertEqual(snap["found_serving"], [])
+        self.assertIn("somebody-elses-model", snap["address_in_use"]["alpha"])
+        self.assertIsNone(server.poll())
+
+    def test_two_models_serving_at_once_keeps_one_and_stops_the_other_at_the_first_switch(self):
+        gamma = {"id": "gamma", "family": "c", "scores": {"default": 1}}
+        rig = self.rig([AUTHOR, REVIEWER, gamma])
+        keep, stray = self.preload(rig, "alpha"), self.preload(rig, "gamma")
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        start = rig.store.job(job)["meta"]["hardware_at_start"]
+        self.assertEqual(start["loaded"], "alpha")
+        self.assertTrue(any("also being served: gamma" in n for n in start["notes"]))
+        self.assertIsNotNone(keep.wait(timeout=10))
+        self.assertIsNotNone(stray.wait(timeout=10))
+
+    def test_hardware_command_only_looks(self):
+        rig = self.rig([AUTHOR, REVIEWER])
+        server = self.preload(rig, "alpha")
+        out = subprocess.run(
+            [sys.executable, "-m", "secondpass", "hardware", "--json", "--config", str(rig.path)],
+            cwd=ROOT, capture_output=True, text=True, timeout=30,
+        )
+        snap = json.loads(out.stdout)
+        self.assertEqual((snap["loaded"], snap["found_serving"], snap["job_running"]), (None, ["alpha"], False))
+        self.assertIsNone(server.poll())
+        self.assertFalse((rig.cfg.state_dir / "engine.json").exists())
+
+    def test_shared_daemon_reports_what_it_has_loaded(self):
+        port = free_port()
+        daemon = subprocess.Popen([sys.executable, str(MOCK), "--port", str(port), "--name", "daemon"], stdout=subprocess.DEVNULL)
+        self.addCleanup(lambda: (daemon.kill(), daemon.wait()))
+        base = f"http://127.0.0.1:{port}"
+        extra = (
+            f'[engines.daemon]\nkind = "http"\nbase_url = "{base}/v1"\nready_timeout_s = 15\nloaded_url = "{base}/admin/ps"\n'
+            f'load_request = {{ url = "{base}/admin/load", body = {{ model = "{{api_model}}" }} }}\n'
+            f'unload_request = {{ url = "{base}/admin/unload", body = {{ model = "{{api_model}}" }} }}\n'
+            '[[models]]\nid = "served"\nengine = "daemon"\nfamily = "d"\napi_model = "served:latest"\nscores = { default = 9 }\n'
+        )
+        rig = self.rig([REVIEWER], extra=extra)
+        for _ in range(100):
+            if client.http_ok(f"{base}/v1/models"):
+                break
+            time.sleep(0.05)
+        look = lambda: Supervisor(rig.cfg, None, None, log=lambda _m: None, manage=False).snapshot()["found_serving"]
+        self.assertEqual(look(), [], "the daemon is up but has nothing loaded")
+        import urllib.request
+        req = urllib.request.Request(f"{base}/admin/load", data=b'{"model": "served:latest"}', headers={"Content-Type": "application/json"})
+        client.OPENER.open(req, timeout=5).read()  # the user loads a model by hand
+        self.assertEqual(look(), ["served"])
+        job = rig.new_job(checks=[FINAL_CHECK])
+        self.assertEqual(rig.run(job), "done", rig.log)
+        with client.OPENER.open(urllib.request.Request(f"{base}/admin/state"), timeout=5) as resp:
+            history = json.loads(resp.read())["history"]
+        # secondpass never loaded it (it was there), and unloaded it through the daemon's API to switch
+        self.assertEqual(history, [["load", "served:latest"], ["unload", "served:latest"]])
+
+    def test_foreign_gpu_use_is_noted_up_front(self):
+        gauge = Path(self.tmp) / "gpu"
+        gauge.write_text("11000\n")
+        rig = self.rig([AUTHOR, REVIEWER], release=f'timeout_s = 0.3\ngpu_query_cmd = ["cat", "{gauge}"]\ngpu_used_mb_max = 500\n', run="swap_retries = 0")
+        job = rig.new_job()
+        self.assertEqual(rig.run(job), "blocked", rig.log)
+        start = rig.store.job(job)["meta"]["hardware_at_start"]
+        self.assertEqual(start["gpu_used_mb"], [11000])
+        self.assertTrue(any("something this config does not describe" in n for n in start["notes"]))
+
+    # ---- the rest ----------------------------------------------------------------------
 
     def test_happy_path_catches_the_bug_and_batches_by_model(self):
         rig = self.rig([AUTHOR, REVIEWER])
@@ -391,6 +527,13 @@ class UnitTests(unittest.TestCase):
             self.assertEqual(router.pick_reviewer("code", "alpha", exclude={"beta"}), "alpha2")
             self.assertIsNone(router.pick_reviewer("code", "alpha", exclude={"beta", "alpha2"}))
             self.assertEqual(router.relation("alpha", "alpha2"), "same family")
+            # a loaded model wins ties (and near-ties within reuse_margin), never a clear gap
+            warm = Router(rig.cfg, warm="alpha2")
+            self.assertEqual(warm.pick_author("code"), "alpha")
+            rig.cfg.routing.reuse_margin = 1.0
+            self.assertEqual(warm.pick_author("code"), "alpha2")
+            rig.cfg.routing.prefer_loaded = False
+            self.assertEqual(warm.pick_author("code"), "alpha")
             rig.store.close()
 
     def test_config_errors_are_explicit(self):

@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import client
 
@@ -31,14 +32,16 @@ class EngineError(Exception):
 
 
 def ps_token(pid: int) -> str:
-    """Start time of a pid as ps reports it. Tells a recorded process from a recycled pid."""
+    """Start time of a pid as ps reports it. Tells a recorded process from a recycled pid.
+    Empty when the process is gone, including one that has exited but not been reaped."""
     try:
         out = subprocess.run(
-            ["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10
+            ["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10
         )
     except (OSError, subprocess.SubprocessError):
         return ""
-    return out.stdout.strip()
+    state, _, started = out.stdout.strip().partition(" ")
+    return "" if state.startswith("Z") else started.strip()
 
 
 def run_cmd(cmd: list, timeout: float, env: dict | None = None, cwd: str | None = None) -> tuple:
@@ -58,13 +61,16 @@ def run_cmd(cmd: list, timeout: float, env: dict | None = None, cwd: str | None 
     return out.returncode, (out.stdout + out.stderr)[-2000:]
 
 
-def kill_group(pid: int, token: str, grace: float) -> bool:
-    """Stop the process group led by pid, if it is still the process we recorded."""
+def kill_pid(pid, token: str, grace: float, group: bool = False) -> bool:
+    """Stop a recorded process, if it is still the same process. group=True signals the
+    whole process group (only for engines secondpass started itself, which lead their own
+    group); a process someone else started is signalled alone."""
     if not pid or not token or ps_token(pid) != token:
         return True
+    send = os.killpg if group else os.kill
     for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 10.0)):
         try:
-            os.killpg(pid, sig)
+            send(pid, sig)
         except ProcessLookupError:
             return True
         except PermissionError:
@@ -77,6 +83,67 @@ def kill_group(pid: int, token: str, grace: float) -> bool:
     return ps_token(pid) != token
 
 
+def pid_on_port(port: int):
+    """Pid of the process listening on a local TCP port, or None if it cannot be found."""
+    pids = set()
+    try:  # Linux: match the listening socket's inode to an open file descriptor
+        inodes = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(table) as fh:
+                    rows = fh.read().splitlines()[1:]
+            except OSError:
+                continue
+            for row in rows:
+                cols = row.split()
+                if len(cols) > 9 and cols[3] == "0A" and int(cols[1].rsplit(":", 1)[1], 16) == port:
+                    inodes.add(cols[9])
+        for entry in os.listdir("/proc") if inodes else []:
+            if not entry.isdigit():
+                continue
+            try:
+                for fd in os.listdir(f"/proc/{entry}/fd"):
+                    try:
+                        target = os.readlink(f"/proc/{entry}/fd/{fd}")
+                    except OSError:
+                        continue
+                    if target.startswith("socket:[") and target[8:-1] in inodes:
+                        pids.add(int(entry))
+                        break
+            except OSError:
+                continue
+    except (OSError, ValueError):
+        pass
+    if not pids:  # macOS and anything else with lsof
+        code, out = run_cmd(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], 10)
+        if code == 0:
+            pids = {int(x) for x in out.split() if x.isdigit()}
+    return min(pids) if pids else None
+
+
+def listed_names(text: str) -> list:
+    """Model names in a JSON listing (OpenAI /models, Ollama /api/ps and similar shapes)."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    names = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("id", "name", "model") and isinstance(value, str):
+                    names.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(data)
+    return names
+
+
 class Engine:
     """Base adapter. Subclass this for an engine the built-in kinds do not cover."""
 
@@ -87,6 +154,45 @@ class Engine:
         self.pid = record.get("pid")
         self.token = record.get("token", "")
         self.log_path = record.get("log", "")
+        self.foreign = bool(record.get("foreign"))  # serving before secondpass came along
+
+    def probe(self) -> tuple:
+        """Is this model being served right now, whoever started it? Returns (state, detail):
+        "serving", "other" (its address answers, but for a different model) or "down".
+
+        loaded_cmd: exit code 0 means this model is loaded.
+        loaded_url: a JSON listing of what is loaded; the model's name must be in it.
+        Neither: for kind "process" (one server per model) the model's own address is asked.
+        Shared servers list every model they could serve, so they need one of the two above.
+        """
+        engine, model = self.model.engine, self.model
+        if engine.loaded_cmd:
+            code, _ = run_cmd([str(a) for a in model.fill(engine.loaded_cmd)], 30, model.launch_env)
+            return ("serving", "") if code == 0 else ("down", "")
+        explicit = bool(engine.loaded_url)
+        if not explicit and engine.kind != "process":
+            return "down", ""
+        url = model.fill(engine.loaded_url) if explicit else model.url + engine.ready_path
+        text = client.http_get(url, client.auth_headers(model))
+        if text is None:
+            return "down", ""
+        wanted = {model.id.lower(), (model.api_model or model.id).lower()}
+        names = listed_names(text)
+        if any(n.lower() in wanted or Path(n).stem.lower() in wanted for n in names):
+            return "serving", ""
+        if explicit:
+            hit = not names and any(w in text.lower() for w in wanted)
+            return ("serving", "") if hit else ("down", "")
+        if not names:
+            shared = [m.id for m in self.cfg.enabled_models() if m.id != model.id and m.url == model.url]
+            if shared:
+                return "other", "the server does not say which model it holds"
+            return "serving", ""
+        return "other", "it reports " + ", ".join(names[:5])
+
+    def adopt_running(self) -> None:
+        """Take over a model that is already being served by something secondpass did not start."""
+        self.foreign = True
 
     def start(self) -> None:
         """Begin loading the model. May return before it is ready."""
@@ -112,6 +218,7 @@ class Engine:
             "pid": self.pid,
             "token": self.token,
             "log": str(self.log_path),
+            "foreign": self.foreign,
             "started": time.time(),
         }
 
@@ -129,7 +236,15 @@ class ProcessEngine(Engine):
         super().__init__(model, cfg, record)
         self.proc = None
 
+    def adopt_running(self) -> None:
+        self.foreign = True
+        where = urlparse(self.model.url)
+        if where.hostname in ("127.0.0.1", "localhost", "::1") and where.port:
+            self.pid = pid_on_port(where.port)
+            self.token = ps_token(self.pid) if self.pid else ""
+
     def start(self) -> None:
+        self.foreign = False
         cmd = self.model.launch_cmd
         logs = cfg_logs(self.cfg)
         self.log_path = logs / f"{self.model.id}-{time.strftime('%Y%m%d-%H%M%S')}.log"
@@ -152,6 +267,8 @@ class ProcessEngine(Engine):
     def alive(self):
         if self.proc is not None:
             return self.proc.poll() is None
+        if self.foreign and not self.pid:
+            return None  # someone else's process that could not be identified: go by readiness
         return bool(self.pid and self.token and ps_token(self.pid) == self.token)
 
     def stop(self) -> None:
@@ -171,7 +288,14 @@ class ProcessEngine(Engine):
                         raise EngineError(f"engine pid {self.pid} did not exit") from exc
             self._signal(signal.SIGKILL)  # anything the server left behind in its group
             return
-        if not kill_group(self.pid, self.token, self.model.engine.stop_timeout_s):
+        if self.foreign and not self.pid:
+            if halt:
+                return
+            raise EngineError(
+                f"{self.model.id} was started outside secondpass and its process could not be identified; "
+                "stop it yourself or give its engine a stop_cmd"
+            )
+        if not kill_pid(self.pid, self.token, self.model.engine.stop_timeout_s, group=not self.foreign):
             raise EngineError(f"engine pid {self.pid} did not exit")
 
     def _signal(self, sig) -> None:

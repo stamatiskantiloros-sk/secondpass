@@ -43,6 +43,7 @@ run "<problem>"      start a job        --problem-file F   --input PATH   --chec
 resume <job>         continue a job     --retry (blocked tasks)   --retry-flagged   --detach
 status [<job>]       list jobs / show one                          --json
 wait <job>           block until the job stops                     --timeout S
+hardware             what is loaded right now and how full the GPUs and RAM are   --json
 models               the model table and the routing it produces
 doctor               check the config                              --swap-test
 unload               stop whichever model is loaded
@@ -76,6 +77,36 @@ model with the most waiting work. Two independent tasks with the same author and
 cost three loads in total, however many tasks there are. Dependencies cost extra switches,
 so the scoper is told to avoid them.
 
+### What is already loaded when a job starts
+
+Every `run` and `resume` begins by looking at the machine before touching it:
+
+- the engine an earlier secondpass run left loaded, if any;
+- every configured model, asked whether it is being served right now, whoever started it;
+- GPU memory in use and RAM available.
+
+A configured model that is found serving, and passes the canary, is adopted as the loaded
+model and the plan is built around it:
+
+- It does the scoping if it is as good at scoping as the configured scoper (the `scope`
+  score, within `reuse_margin`). Give your models a `scope` score to control this.
+- It wins routing ties (within `reuse_margin`) for author and second pass.
+- The scheduler does its work first, as it does for any loaded model.
+- It is stopped only when a switch to another model needs the hardware. If the job never
+  switches, it is left running exactly as it was found. Set `discovery.stop_adopted = false`
+  if secondpass must never stop a model you started; other models then cannot load until
+  you stop it yourself, and their tasks wait as `blocked`.
+
+Anything secondpass cannot identify is left alone and reported: a server on a model's
+address that reports a different model, or GPU memory in use by something outside the
+config. The report records what was found under "Hardware when the job started".
+
+How "is it loaded?" is answered depends on the engine kind. For `process` engines (one
+server per model) the model's own address is asked and its listed model name compared.
+Servers that hold many models need `loaded_url` (a JSON listing of what is loaded now) or
+`loaded_cmd` (exit code 0 means this model is loaded); `config/engines.examples.toml` shows
+both.
+
 ### What a model switch involves
 
 1. Stop the old engine (stop command, then SIGTERM, then SIGKILL on its process group).
@@ -93,6 +124,8 @@ so the scoper is told to avoid them.
 | Engine dies mid-request | The stream stalls or breaks, the engine is reloaded and the step is retried |
 | Output is unusable or cut off | The model gets a repair request, `output_retries` times |
 | The second pass cannot be completed | The task is `flagged` and the unreviewed draft is kept |
+| A model is already loaded when the job starts | It is detected, used first, and only stopped when a switch needs the hardware |
+| Something unknown is holding the GPUs | Noted up front; loads wait for it to clear, then fail cleanly. It is never killed |
 | Orchestrator is killed or the box reboots | `resume` continues from the last committed step and reuses the model if it is still loaded |
 
 `blocked` means "fix the engine, then `resume <job> --retry`". `flagged` means "there is a
@@ -110,7 +143,8 @@ Nothing in the code knows about any particular engine.
 | `external` | A swap proxy or any always-on endpoint | just `base_url` |
 
 Each engine also has `api = "openai"` (`/chat/completions`) or `"anthropic"` (`/messages`),
-a readiness check (`ready_path` or `ready_cmd`), and optional `env`, `cwd`, `api_key_env`.
+a readiness check (`ready_path` or `ready_cmd`), an optional "what is loaded" check
+(`loaded_url` or `loaded_cmd`), and optional `env`, `cwd`, `api_key_env`.
 For anything else, write a small adapter class and name it with `adapter = "module:Class"`;
 `examples/custom_adapter.py` shows one.
 

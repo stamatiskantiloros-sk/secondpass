@@ -50,6 +50,18 @@ def http_ok(url: str, headers: dict | None = None, timeout: float = 5.0) -> bool
         return False
 
 
+def http_get(url: str, headers: dict | None = None, timeout: float = 5.0):
+    """Body of a GET as text, or None if the address does not answer with 2xx."""
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with OPENER.open(req, timeout=timeout) as resp:
+            if not 200 <= resp.status < 300:
+                return None
+            return resp.read(1_000_000).decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
+        return None
+
+
 def _request(model, messages: list, temperature: float, max_tokens: int | None) -> tuple:
     limit = max_tokens or model.max_output_tokens
     name = model.api_model or model.id

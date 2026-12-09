@@ -17,7 +17,7 @@ from .engines import ps_token
 from .pipeline import Pipeline, reset_for_retry
 from .router import Router
 from .store import Store
-from .supervisor import Supervisor, SwapError
+from .supervisor import Supervisor, SwapError, origin
 
 EXIT = {"done": 0, "planned": 0, "flagged": 2, "blocked": 3}
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
@@ -288,7 +288,9 @@ def cmd_doctor(args) -> int:
         if m.engine.kind in ("process", "command") and cmd and shutil.which(cmd[0]) is None and not Path(cmd[0]).exists():
             print(f"  problem: {m.id}: start command {cmd[0]!r} was not found")
             problems += 1
-    sup = Supervisor(cfg, None, None, log=lambda msg: print(f"  {msg}"))
+    busy = orchestrator_running(cfg)
+    sup = Supervisor(cfg, None, None, log=lambda msg: print(f"  {msg}"), manage=False)
+    _print_hardware(sup.snapshot())
     issues = sup._release_problems()
     print("release check now: " + ("clear" if not issues else "; ".join(issues)))
     if not cfg.release.gpu_query_cmd and not cfg.release.ram_available_mb_min:
@@ -297,8 +299,13 @@ def cmd_doctor(args) -> int:
     if not args.swap_test:
         print("\nrun 'doctor --swap-test' to load every model once and time it")
         return 1 if problems else 0
+    if busy:
+        print("\na job is running; not starting the swap test")
+        return 1
     print("\nswap test: loading every enabled model in turn")
     with Lock(cfg.state_dir / "orchestrator.lock"):
+        sup = Supervisor(cfg, None, None, log=lambda msg: print(f"  {msg}"))
+        sup.discover()
         for m in cfg.enabled_models():
             started = time.time()
             try:
@@ -316,10 +323,39 @@ def cmd_doctor(args) -> int:
 def cmd_unload(args) -> int:
     cfg = load(args.config)
     with Lock(cfg.state_dir / "orchestrator.lock"):
-        sup = Supervisor(cfg, None, None)
+        sup = Supervisor(cfg, None, None, log=lambda _msg: None)
+        sup.discover()  # also finds a model that something else started
         current = sup.current_id
-        sup.unload()
+        sup.unload(explicit=True)
     print(f"unloaded {current}" if current else "nothing was loaded")
+    return 0
+
+
+def _print_hardware(snap: dict) -> None:
+    if snap["loaded"]:
+        print(f"loaded model: {snap['loaded']} ({origin(snap['loaded_by'])})")
+    else:
+        print("loaded model: none recorded")
+    if snap["found_serving"]:
+        print(f"found serving (not started by secondpass): {', '.join(snap['found_serving'])}")
+    if snap["gpu_used_mb"] is not None:
+        print(f"GPU memory in use (MB): {snap['gpu_used_mb']}")
+    if snap["ram_available_mb"] is not None:
+        print(f"RAM available (MB): {snap['ram_available_mb']}")
+    for note in snap["notes"]:
+        print(f"note: {note}")
+
+
+def cmd_hardware(args) -> int:
+    """Show what is loaded and how full the hardware is. Changes nothing."""
+    cfg = load(args.config)
+    snap = Supervisor(cfg, None, None, log=lambda _msg: None, manage=False).snapshot()
+    snap["job_running"] = orchestrator_running(cfg)
+    if args.json:
+        print(json.dumps(snap, indent=2))
+    else:
+        _print_hardware(snap)
+        print("a secondpass job is running" if snap["job_running"] else "no secondpass job is running")
     return 0
 
 
@@ -368,6 +404,10 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("unload", parents=[common], help="stop whichever model is loaded")
     p.set_defaults(fn=cmd_unload)
+
+    p = sub.add_parser("hardware", parents=[common], help="show what is already loaded and how full the hardware is")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_hardware)
 
     args = parser.parse_args(argv)
     try:

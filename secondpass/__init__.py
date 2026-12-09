@@ -1,3 +1,3 @@
 """secondpass: scope, delegate and adversarially review work on local models, one model loaded at a time."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

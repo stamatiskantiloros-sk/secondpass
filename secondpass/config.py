@@ -39,6 +39,8 @@ class EngineCfg:
     base_url: str = ""
     ready_path: str = "/models"
     ready_cmd: list = field(default_factory=list)
+    loaded_url: str = ""
+    loaded_cmd: list = field(default_factory=list)
     load_request: dict = field(default_factory=dict)
     unload_request: dict = field(default_factory=dict)
     ready_timeout_s: float = 900.0
@@ -158,8 +160,16 @@ class RoutingCfg:
     default_type: str = "general"
     mode: str = "table"
     reuse_margin: float = 0.0
+    prefer_loaded: bool = True
     allow_self_review: bool = False
     overrides: dict = field(default_factory=dict)
+
+
+@dataclass
+class DiscoveryCfg:
+    enabled: bool = True
+    canary: bool = True
+    stop_adopted: bool = True
 
 
 @dataclass
@@ -181,6 +191,7 @@ class Config:
     models: dict
     checks: dict
     prompts_dir: str = ""
+    discovery: DiscoveryCfg = field(default_factory=DiscoveryCfg)
 
     @property
     def state_dir(self) -> Path:
@@ -199,7 +210,7 @@ def load(path: str | os.PathLike) -> Config:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
-    known = {"run", "release", "routing", "sampling", "engines", "models", "checks", "prompts"}
+    known = {"run", "release", "routing", "sampling", "discovery", "engines", "models", "checks", "prompts"}
     unknown = set(raw) - known
     if unknown:
         raise ConfigError(f"{path}: unknown section(s) {sorted(unknown)}")
@@ -235,6 +246,7 @@ def load(path: str | os.PathLike) -> Config:
         models=models,
         checks=dict(raw.get("checks", {})),
         prompts_dir=str(raw.get("prompts", {}).get("dir", "")),
+        discovery=_build(DiscoveryCfg, raw.get("discovery", {}), "[discovery]"),
     )
     _validate(cfg)
     return cfg
