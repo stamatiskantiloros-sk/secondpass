@@ -1,230 +1,362 @@
 # secondpass
 
-Give it a problem. It scopes the problem into tasks, hands each task to the local model
-best suited to it, then has a second, different model review the result adversarially and
-fix or improve it. Only one model is ever loaded, so each one can use the whole rig.
+**Solve a problem with your local models, with a second model checking the first.**
 
-- Python 3.11+, standard library only. Nothing to install.
-- Engine-agnostic: an engine is a few lines of config (how to start it, how to tell it is
-  ready, how to stop it, which API dialect it speaks).
-- Every finished step is committed to SQLite before the next one starts. A failed model
-  switch, a crashed engine or a killed run costs one retry, not the job.
+You describe a problem. secondpass splits it into tasks, gives each task to the local
+model that is best at that kind of work, and then has a *different* model review the
+result, look for mistakes, and fix them. It loads one model at a time, so every model
+gets the whole machine.
 
-## Try it without a GPU
+```mermaid
+flowchart LR
+    P([Your problem]) --> S[Scope<br/>split into tasks]
+    S --> R[Route<br/>pick two models per task]
+    R --> G{Evidence gate<br/>do the models work?}
+    G --> D[Draft<br/>first model writes]
+    D --> V[Second pass<br/>another model reviews and fixes]
+    V --> C{Checks pass?}
+    C -- yes --> O([Report and files])
+    C -- no --> D
+```
 
-`config/mock.toml` uses a fake engine whose first draft contains a real bug.
+Three things it is built to guarantee:
+
+1. **One model at a time.** Two models are never loaded together.
+2. **Nothing is lost.** Every finished step is saved before the next one starts. If a model
+   fails to load, an engine crashes, or the machine reboots, the job picks up where it
+   stopped.
+3. **No engine is special.** llama.cpp, vLLM, Ollama, LM Studio, Unsloth, Strata, Maya or
+   whatever comes next: an engine is a few lines of config.
+
+It needs Python 3.11 or newer and nothing else. There is nothing to install.
+
+## Contents
+
+- [Try it in one minute](#try-it-in-one-minute)
+- [Set it up for your machine](#set-it-up-for-your-machine)
+- [Everyday use](#everyday-use)
+- [Reading the result](#reading-the-result)
+- [How it works](#how-it-works)
+- [Engines](#engines)
+- [Using it from an AI agent](#using-it-from-an-ai-agent)
+- [Safety and limits](#safety-and-limits)
+- [Words used here](#words-used-here)
+
+## Try it in one minute
+
+You do not need a GPU for this. The repo includes a fake engine that pretends to be two
+models. Its first draft contains a real bug, so you can watch the second model catch it.
 
 ```bash
 python3 -m secondpass run --config config/mock.toml "Write fizzbuzz and document it." \
   --check "python3 -c \"import fizzbuzz; assert fizzbuzz.fizzbuzz(15) == 'FizzBuzz'\""
 ```
 
-You will see three model loads (plan, both drafts, both reviews), the reviewer catching
-the bug, and a `REPORT.md` plus the finished files under `state-mock/jobs/<job>/`.
-
-Run the tests with `python3 -m unittest discover -s tests`.
-
-## Set it up for your rig
-
-1. Copy `config/rig.example.toml` to `config/rig.toml`.
-2. For each engine, put the launch command you have tested by hand into the config (or
-   into a small script the config calls). `config/engines.examples.toml` has recipes for
-   llama.cpp, vLLM, Ollama, LM Studio, Unsloth, swap proxies and a remote rig over ssh.
-3. List your models with their engine, family and scores per task type.
-4. `python3 -m secondpass doctor` checks the config and shows who would get what.
-5. `python3 -m secondpass verify` loads every model once, tests it, records the evidence
-   that it works with this exact config, and tells you how long each load took so you
-   can set the timeouts. Jobs will not give a model work without that evidence.
-
-## Commands
+What you will see, shortened:
 
 ```
-run "<problem>"      start a job        --problem-file F   --input PATH   --check "CMD"
-                                        --plan-file F      --plan-only    --detach
-resume <job>         continue a job     --retry (blocked tasks)   --retry-flagged   --detach
-status [<job>]       list jobs / show one                          --json
-wait <job>           block until the job stops                     --timeout S
-hardware             what is loaded right now and how full the GPUs and RAM are   --json
-models               the model table and the routing it produces
-doctor               check the config and show the routing
-verify [model ...]   load models, test them, record evidence that they work
-unload               stop whichever model is loaded
+loading reviewer-b                      <- model 1 is loaded, tested, and writes the plan
+reviewer-b passed verification
+plan: 2 task(s)
+evidence gate: verifying before any task work: author-a
+loading author-a                        <- model 2 is loaded and tested
+  [t1] draft on author-a: ok            <- it writes both drafts
+  [t2] draft on author-a: ok
+loading reviewer-b                      <- back to model 1 for both reviews
+  [t1] review on reviewer-b: ok         <- it finds the bug ...
+  [t1] revise on reviewer-b: ok         <- ... and fixes it
+final checks passed
+job 20261209-145900-7849: done
 ```
 
-All take `--config FILE` (default `config/rig.toml`, or `$SECONDPASS_CONFIG`).
+The finished files and a `REPORT.md` are under `state-mock/jobs/<job>/`.
 
-Exit codes of `run`, `resume` and `wait`: 0 done, 2 flagged, 3 blocked, 1 error, 4 wait timed out.
+To run the test suite: `python3 -m unittest discover -s tests`
 
-## How a job runs
+## Set it up for your machine
 
-1. **Scope.** The scoper model turns the problem into a few tasks: a spec, checkable
-   acceptance criteria, input and output files, dependencies, and a task type.
-2. **Route.** Code, not a model, picks the author for each task from your score table and
-   picks the second-pass model from a different family. (`routing.mode = "scoper"` lets the
-   scoper propose models; `--plan-file` lets you write the plan yourself.)
-3. **Draft.** The author writes the task's files in one response.
-4. **Second pass.** The reviewer sees the spec, the criteria and the files, never the
-   author's notes. It returns structured findings, then applies its own fixes and
-   improvements. `tasks/<id>/second-pass.diff` shows exactly what it changed.
-5. **Checks.** Your compilers, linters or tests run on the result. If they fail, the loaded
-   model gets a try at fixing it; if they still fail, the task goes back to the author for
-   another round, up to `max_rounds`.
-6. **Report.** `REPORT.md`, `result.json` and the finished files in `workspace/`.
+1. **Copy the template.** `cp config/rig.example.toml config/rig.toml`
+2. **Describe your engines.** For each one, write the command that starts it. Use the
+   command you have already tested by hand. `config/engines.examples.toml` has ready-made
+   blocks for llama.cpp, vLLM, Ollama, LM Studio, Unsloth, swap proxies and a GPU box
+   reached over ssh.
+3. **List your models.** Each model needs:
+   - `engine`: which engine runs it
+   - `family`: for example `qwen` or `deepseek`. The reviewer is picked from a different
+     family, because related models tend to make the same mistakes.
+   - `scores`: how good it is at each kind of task. The numbers are yours; base them on a
+     few test tasks.
+4. **Check the config.** `python3 -m secondpass doctor`
+5. **Prove the models work.** `python3 -m secondpass verify` loads each model once, tests
+   it and saves the result. Jobs refuse to give work to a model without this proof (see
+   [the evidence gate](#3-it-makes-sure-the-models-work-the-evidence-gate)).
 
-### Scheduling around the one-model limit
+A model entry looks like this:
 
-Work is scheduled by model, not by task. Each time round, the scheduler looks at every step
-that is ready, stays on the loaded model while it has anything to do, and otherwise loads the
-model with the most waiting work. Two independent tasks with the same author and reviewer
-cost three loads in total, however many tasks there are. Dependencies cost extra switches,
-so the scoper is told to avoid them.
+```toml
+[[models]]
+id = "qwen-flash"
+engine = "strata"
+family = "qwen"
+api_model = "qwen3.8-flash-next"     # the name the server uses for this model
+scores = { code = 7, writing = 7, analysis = 8, scope = 8 }
+context_tokens = 32768
+```
 
-### What is already loaded when a job starts
+Every setting is explained by a comment in `config/rig.example.toml`.
 
-Every `run` and `resume` begins by looking at the machine before touching it:
+## Everyday use
 
-- the engine an earlier secondpass run left loaded, if any;
-- every configured model, asked whether it is being served right now, whoever started it;
-- GPU memory in use and RAM available.
+A typical session:
 
-A configured model that is found serving, and passes the canary, is adopted as the loaded
-model and the plan is built around it:
+```bash
+# Start a job in the background. It prints a job id.
+python3 -m secondpass run --problem-file problem.md --input ./myproject --check "pytest -q" --detach
 
-- It does the scoping if it is as good at scoping as the configured scoper (the `scope`
-  score, within `reuse_margin`). Give your models a `scope` score to control this.
-- It wins routing ties (within `reuse_margin`) for author and second pass.
-- The scheduler does its work first, as it does for any loaded model.
-- It is stopped only when a switch to another model needs the hardware. If the job never
-  switches, it is left running exactly as it was found. Set `discovery.stop_adopted = false`
-  if secondpass must never stop a model you started; other models then cannot load until
-  you stop it yourself, and their tasks wait as `blocked`.
+# Wait for it to finish, then read what happened.
+python3 -m secondpass wait <job>
+cat state/jobs/<job>/REPORT.md
+```
 
-Anything secondpass cannot identify is left alone and reported: a server on a model's
-address that reports a different model, or GPU memory in use by something outside the
-config. The report records what was found under "Hardware when the job started".
+All commands:
 
-How "is it loaded?" is answered depends on the engine kind. For `process` engines (one
-server per model) the model's own address is asked and its listed model name compared.
-Servers that hold many models need `loaded_url` (a JSON listing of what is loaded now) or
-`loaded_cmd` (exit code 0 means this model is loaded); `config/engines.examples.toml` shows
-both.
-
-### Evidence before work
-
-No model gets real work on trust. Before the plan continues past scoping, every model in
-it must have evidence that it works with its current config. A model is verified while it
-is loaded, with checks for exactly what the pipeline depends on:
-
-| Check | What it proves |
+| Command | What it does |
 |---|---|
-| load and canary | The engine starts, becomes ready and answers a prompt with a known answer |
-| identity | The server reports the model the config says it should be serving |
-| json | It returns a small JSON object exactly as asked (plans and reviews are JSON) |
-| files | It returns a file in the marker format (every draft and fix uses it) |
-| context | It still recalls the start of a prompt about as long as `context_probe` of the configured context, so a server launched with a smaller window than `context_tokens` is caught instead of silently truncating your tasks |
-| release | After it is stopped, the GPUs and RAM really are free again (recorded at the next switch) |
+| `run "<problem>"` | Start a job. See the options below. |
+| `resume <job>` | Continue a job from where it stopped. Add `--retry` to retry blocked tasks, `--retry-flagged` to redo flagged ones. |
+| `status [<job>]` | List all jobs, or show one job task by task. `--json` for programs. |
+| `wait <job>` | Wait until a job stops. `--timeout SECONDS` to give up waiting. |
+| `hardware` | Show which model is loaded right now and how full the GPUs and RAM are. Changes nothing. |
+| `models` | Show your models, whether each has valid evidence, and who would get which kind of task. |
+| `doctor` | Check the config for mistakes. |
+| `verify [model ...]` | Load models, test them and save the evidence. Run it after changing a config or upgrading an engine. |
+| `unload` | Stop whichever model is loaded. |
 
-The result is stored in `state/evidence.json` with a fingerprint of the config it was
-tested with: launch command, address, API dialect, model name, context and output sizes,
-request extras, and the engine version if you give the engine a `version_cmd`. Change any
-of those and the evidence stops counting. It also expires after `max_age_days`.
+Options for `run`:
 
-`[verification] mode` decides what happens when evidence is missing:
-
-- `before_work` (default): the scoper is verified when it loads; then, before any task
-  starts, every other model in the plan is loaded and verified. A model that fails is
-  marked unavailable and its tasks are rerouted before anything was spent on it. The
-  first job after a config change pays for this with extra loads; later jobs reuse the
-  evidence and pay nothing.
-- `on_load`: each model is verified the first time it is loaded. No extra loads, but a
-  broken reviewer is only discovered after the drafts are written.
-- `strict`: a job never verifies. Without valid evidence nothing is loaded and the job is
-  `blocked` until you run `secondpass verify`.
-- `off`: no evidence required.
-
-Run `secondpass verify` after changing a config or upgrading an engine and the gate costs
-nothing at job time. `secondpass models` shows the evidence state of every model, and each
-report has an "Evidence that the models work" table.
-
-### What a model switch involves
-
-1. Stop the old engine (stop command, then SIGTERM, then SIGKILL on its process group).
-2. Wait until the hardware is really free: every GPU below `gpu_used_mb_max`, system RAM
-   above `ram_available_mb_min`.
-3. Start the new engine and wait for its readiness check, failing fast if the process dies.
-4. Send a canary prompt with a known answer.
-
-| What goes wrong | What happens |
+| Option | Meaning |
 |---|---|
-| Old engine has not released VRAM or RAM | The new load waits, then fails cleanly instead of running out of memory |
-| Load hangs, crashes or fails the canary | Retried `swap_retries` times, then the model is marked unavailable for this run |
-| A model is unavailable | Its tasks move to its `fallback`, then to the next best model in the table |
-| No replacement exists | Those tasks become `blocked` with their work kept; everything else continues |
-| Engine dies mid-request | The stream stalls or breaks, the engine is reloaded and the step is retried |
-| Output is unusable or cut off | The model gets a repair request, `output_retries` times |
-| The second pass cannot be completed | The task is `flagged` and the unreviewed draft is kept |
-| A model loads but its config is wrong (context too small, cannot follow the output formats) | It fails verification before it is given any work, and its tasks are rerouted |
-| A model is already loaded when the job starts | It is detected, used first, and only stopped when a switch needs the hardware |
-| Something unknown is holding the GPUs | Noted up front; loads wait for it to clear, then fail cleanly. It is never killed |
-| Orchestrator is killed or the box reboots | `resume` continues from the last committed step and reuses the model if it is still loaded |
+| `--problem-file FILE` | Read the problem from a file instead of the command line. |
+| `--input PATH` | Copy a file or folder into the job so the models can read it. Repeatable. |
+| `--check "COMMAND"` | A command that must succeed on the finished files, such as a test suite. Repeatable. |
+| `--plan-only` | Stop after planning so you can read the plan first. Continue with `resume`. |
+| `--plan-file FILE` | Use a plan you wrote yourself instead of asking a model. |
+| `--detach` | Run in the background. |
 
-`blocked` means "fix the engine, then `resume <job> --retry`". `flagged` means "there is a
-result, but read the report before trusting it".
+Every command accepts `--config FILE`. The default is `config/rig.toml`.
+
+## Reading the result
+
+Each job ends in one of these states:
+
+| Status | Exit code | What it means | What to do |
+|---|---|---|---|
+| `done` | 0 | Every task was written, reviewed by a second model, and passed its checks. | Use the files. |
+| `flagged` | 2 | There is a result, but something is not fully trusted: a task was not reviewed, or a check still fails. | Read `REPORT.md` before using it. |
+| `blocked` | 3 | A model would not load, stay up or pass verification, and no other model could take over. The work done so far is kept. | Fix the engine or config, then `resume <job> --retry`. |
+| `stopped` | | The run died part-way, for example in a reboot. | `resume <job>`. Finished steps are not redone. |
+| `error` | 1 | Something unexpected went wrong. | Look at the end of `run.log`. |
+
+Where things are, under `state/`:
+
+```
+jobs/<job>/REPORT.md       what happened, in plain language
+jobs/<job>/workspace/      the finished files
+jobs/<job>/tasks/<id>/     each draft, each review, and second-pass.diff:
+                           exactly what the second model changed
+jobs/<job>/run.log         the full log of the run
+jobs/<job>/result.json     the report as data, for programs
+evidence.json              proof that each model works, and with which config
+engine.json                which model is loaded right now
+logs/                      what each engine printed while loading
+secondpass.db              every job, task and step, with the raw model output
+```
+
+## How it works
+
+### 1. The steps of a job
+
+1. **Scope.** One model (the *scoper*) splits the problem into a few tasks. Each task gets
+   a description, a list of things that must be true when it is done, and a type such as
+   `code` or `writing`.
+2. **Route.** Ordinary code, not a model, picks two models for each task from your score
+   table: an *author* to write it and a *reviewer* from a different family to check it.
+3. **Draft.** The author writes the task's files in one go.
+4. **Second pass.** The reviewer sees the task and the result, but not the author's
+   reasoning. It lists what is wrong, then fixes those things itself.
+5. **Checks.** Your own commands (compiler, linter, tests) run on the result. If they
+   fail, the reviewer gets one try at a fix. If they still fail, the task goes back to the
+   author for another round, up to `max_rounds`.
+6. **Report.** A report, the finished files, and a diff of what the second pass changed.
+
+### 2. It looks at the machine before touching it
+
+Every `run` and `resume` starts by checking:
+
+- whether an earlier run left a model loaded;
+- whether any model in your config is being served right now, even if you started it
+  yourself;
+- how much GPU memory and RAM are in use.
+
+If one of your models is already running, secondpass uses it instead of reloading it, and
+plans around it: that model does the planning if it is good enough at it, wins ties when
+models are picked for tasks, and does its work first. It is only stopped when another
+model needs the hardware. If the job never needs another model, it is left running, just
+as you had it.
+
+Anything secondpass does not recognise is reported and left alone. It never kills a
+program it cannot identify.
+
+<details>
+<summary>Details and settings</summary>
+
+- "Good enough at planning" means its `scope` score is within `reuse_margin` of the
+  configured scoper's. Give your models a `scope` score to control this.
+- `discovery.stop_adopted = false` means secondpass will never stop a model you started.
+  Other models then cannot load, and their tasks wait as `blocked` until you stop it.
+- For an engine that runs one server per model (kind `process`), secondpass asks the
+  model's own address and compares the model name it lists with `api_model`. Servers that
+  hold many models (Ollama, LM Studio, swap proxies) need `loaded_url` or `loaded_cmd` so
+  secondpass can ask which one is in memory. The examples file has both.
+
+</details>
+
+### 3. It makes sure the models work (the evidence gate)
+
+A model can load and still be broken: launched with a smaller context window than you
+configured, or unable to answer in the format the pipeline needs. So no model is given a
+task until it has passed these tests with its current config:
+
+| Test | What it shows |
+|---|---|
+| Load and canary | The engine starts and answers a question with a known answer. |
+| Identity | The server says it holds the model your config names. |
+| JSON | It can return a JSON object exactly as asked. Plans and reviews are JSON. |
+| Files | It can return a file in the expected format. Every draft uses it. |
+| Context | It still remembers the start of a long prompt. This catches a context window smaller than `context_tokens`. |
+| Release | After it is stopped, the GPUs and RAM are free again. |
+
+The result is saved in `state/evidence.json` together with a fingerprint of the config
+that was tested. If you change the launch command, the context size, the model name, or
+upgrade the engine, the old proof no longer counts and the model is tested again. Proof
+also expires after `max_age_days`.
+
+Right after planning, secondpass checks that every model in the plan has valid proof.
+What happens when some is missing depends on `[verification] mode`:
+
+| Mode | Behaviour |
+|---|---|
+| `before_work` (default) | The missing models are loaded and tested before any task starts. A model that fails gets no work, and its tasks go to another model. |
+| `on_load` | Each model is tested the first time it is loaded. Cheaper, but a broken reviewer is only found after the drafts are written. |
+| `strict` | Nothing is tested during a job. Without proof nothing is loaded, and the job is `blocked` until you run `verify`. |
+| `off` | No proof needed. |
+
+In `before_work` mode the first job after a config change costs some extra model loads.
+Later jobs reuse the proof. Running `secondpass verify` beforehand avoids the cost at job
+time altogether.
+
+### 4. It works around the one-model limit
+
+Switching models is slow, so work is organised by model, not by task. The scheduler does
+everything the loaded model can do before switching, then loads the model with the most
+work waiting.
+
+For example, with five independent tasks that share an author and a reviewer, a
+task-by-task approach would switch models ten times. secondpass loads three times in
+total: once to plan, once for all five drafts, once for all five reviews.
+
+Tasks that depend on each other cost extra switches, so the scoper is told to avoid
+dependencies where it can.
+
+### 5. Switching models safely
+
+Each switch has four steps, and each is checked:
+
+1. Stop the old engine.
+2. Wait until the GPUs and RAM are really free.
+3. Start the new engine and wait until it is ready.
+4. Ask it a question with a known answer.
+
+### 6. When things go wrong
+
+| Problem | What secondpass does |
+|---|---|
+| The old engine has not let go of memory | Waits, then fails the load cleanly instead of running out of memory. |
+| A model hangs, crashes or answers wrongly while loading | Tries again, then gives up on that model for this run. |
+| A model is given up on | Its tasks go to its `fallback` model, then to the next best model in your table. |
+| No other model can take over | Those tasks become `blocked`, with their work kept. Everything else carries on. |
+| A model loads but is misconfigured | It fails the evidence tests before getting any work. |
+| An engine dies in the middle of a request | The engine is reloaded and the step is repeated. |
+| A model's answer is unusable or cut off | It is told what was wrong and asked again. |
+| The review cannot be completed | The task is `flagged` and the unreviewed draft is kept. |
+| A model was already running when the job started | It is used first, and stopped only when another model needs the hardware. |
+| Something unknown is using the GPUs | It is reported and left alone. Loads wait for it, then fail cleanly. |
+| The orchestrator is killed or the machine reboots | `resume` continues from the last finished step. |
+| Your terminal closes | The job keeps running and keeps writing `run.log`. |
 
 ## Engines
 
-Nothing in the code knows about any particular engine.
+An engine is described in config, never in code. There are four kinds:
 
-| Kind | Use it for | You provide |
+| Kind | Use it when | You write |
 |---|---|---|
-| `process` | A server secondpass should start and own | `start_cmd` |
-| `command` | systemd, docker, a CLI, ssh to another box | `start_cmd`, `stop_cmd` |
-| `http` | A daemon that loads and unloads over its own API | `load_request`, `unload_request` |
-| `external` | A swap proxy or any always-on endpoint | just `base_url` |
+| `process` | secondpass should start the server itself and stop it afterwards. | The start command. |
+| `command` | The server is started by something else: systemd, docker, a CLI, ssh. | A start command and a stop command. |
+| `http` | The server is always running and loads models through its own web API, like Ollama. | The load and unload requests. |
+| `external` | Something else decides what is loaded, like a swap proxy. | Only the address. |
 
-Each engine also has `api = "openai"` (`/chat/completions`) or `"anthropic"` (`/messages`),
-a readiness check (`ready_path` or `ready_cmd`), an optional "what is loaded" check
-(`loaded_url` or `loaded_cmd`), an optional `version_cmd` (so an engine upgrade invalidates
-old evidence), and optional `env`, `cwd`, `api_key_env`.
-For anything else, write a small adapter class and name it with `adapter = "module:Class"`;
-`examples/custom_adapter.py` shows one.
+Optional settings for any engine:
 
-Engines that manage memory themselves (idle unload, pinning most free RAM, restarting on a
-context change) should have those behaviours turned off or accounted for in the `[release]`
-thresholds, so the supervisor is the only thing deciding what is loaded.
+| Setting | Purpose |
+|---|---|
+| `api` | `"openai"` (the default) or `"anthropic"`, depending on which API the server speaks. |
+| `ready_path` or `ready_cmd` | How to tell the server is ready. |
+| `loaded_url` or `loaded_cmd` | How to ask which model is in memory. |
+| `version_cmd` | A command that prints the engine version, so an upgrade triggers new tests. |
+| `env`, `cwd`, `api_key_env` | Environment, working folder, and the name of a variable holding an API key. |
 
-## Using it from an agent
+If an engine needs something none of this covers, write a small Python class and point
+to it with `adapter = "module:Class"`. `examples/custom_adapter.py` shows how.
 
-`SKILL.md` is written for an agent harness: point the agent at this folder, or add the
-folder as a skill. The agent writes the problem to a file, starts a detached run, waits,
-and reads `REPORT.md`.
+Some engines manage memory on their own: they unload when idle, or hold on to most of the
+free RAM. Turn that off where you can, or allow for it in the `[release]` settings, so
+that secondpass is the only thing deciding what is loaded.
 
-One thing to get right: secondpass needs the rig to itself. If the agent driving it is
-itself a local model on the same hardware, the first model load will evict it. Drive
-secondpass from an agent whose model runs somewhere else, or run the CLI directly.
+## Using it from an AI agent
 
-## Files
+`SKILL.md` contains instructions written for an agent. Point your agent at this folder, or
+add the folder to your agent harness as a skill. The agent writes the problem to a file,
+starts a background job, waits, and reads the report.
 
-```
-state/secondpass.db              jobs, tasks, every step and its raw output, engine events
-state/engine.json                which model is loaded right now
-state/evidence.json              the last verification result per model, with its config fingerprint
-state/logs/                      engine stdout/stderr, one file per load
-state/jobs/<job>/REPORT.md       what happened
-state/jobs/<job>/result.json     the same, for programs
-state/jobs/<job>/workspace/      the finished files
-state/jobs/<job>/tasks/<id>/     each draft, each review, the final files, second-pass.diff
-state/jobs/<job>/run.log         the run's log
-```
+One thing to get right: secondpass needs the machine to itself. If the agent driving it
+is itself a local model on the same hardware, the first model switch will unload the
+agent. Drive secondpass from an agent whose model runs somewhere else, or use the
+commands directly.
 
-## Limits worth knowing
+## Safety and limits
 
-- Authors have no tools and work in one response per task. Big problems need good scoping;
-  use `--plan-only` to read the plan before spending hours on it.
-- Routing is only as good as your `scores`. Base them on a handful of your own test tasks,
-  and re-run those after upgrading an engine.
-- Checks run code the models wrote. Run secondpass as an unprivileged user or in a
-  container if that matters on your machine.
-- Model output is only ever written as files inside the job workspace. Paths that try to
-  leave it are rejected, and no command suggested by a model is ever run.
-- POSIX only (Linux, macOS).
+- **Models only write files.** Their output goes into the job's own folder. A file path
+  that tries to leave that folder is rejected, and no command suggested by a model is
+  ever run.
+- **Your checks run model-written code.** A test suite executes what the models wrote. Run
+  secondpass as an unprivileged user or in a container if that matters to you.
+- **One job at a time.** A second job is refused while one is running.
+- **Authors have no tools.** Each task must fit in a single response, so large problems
+  depend on good planning. Use `--plan-only` to read the plan before spending hours on it.
+- **Routing is only as good as your scores.** Re-test your models after upgrading an engine.
+- **Linux and macOS only.**
+- **Tested against the bundled fake engine**, not against every real engine. Run `verify`
+  on your own setup before relying on it.
+
+## Words used here
+
+| Word | Meaning |
+|---|---|
+| Engine | The program that runs a model and answers requests: llama.cpp, Ollama, and so on. |
+| Scoper | The model that splits the problem into tasks. |
+| Author | The model that writes a task's first version. |
+| Reviewer, second pass | A different model that checks the author's work and fixes it. |
+| Family | A group of related models, such as all Qwen models. Author and reviewer come from different families when possible. |
+| Evidence | A saved test result showing that a model works with its current config. |
+| Adopted model | A model that was already running when the job started and is used as it is. |
+| Swap, switch | Unloading one model and loading another. |
